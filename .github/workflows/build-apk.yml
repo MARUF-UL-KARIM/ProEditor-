@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: build-android-apk-${{ github.ref }}
   cancel-in-progress: true
@@ -83,6 +86,8 @@ jobs:
       - name: Generate and configure Capacitor Android project
         env:
           CI: 'true'
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
           if [ ! -d android ]; then
@@ -115,7 +120,7 @@ jobs:
                   gp += prop + '\n'
           open(gp_path, 'w', encoding='utf-8').write(gp)
 
-          # 3. Prevent AAPT from compressing ONNX/WASM/TFLite/MJS assets
+          # 3. Prevent AAPT from compressing ONNX/WASM/TFLite/MJS assets & auto-increment APK version
           build_gradle = 'android/app/build.gradle'
           bg = open(build_gradle, 'r', encoding='utf-8').read()
           if 'noCompress' not in bg:
@@ -128,7 +133,13 @@ jobs:
                       + "\n    androidResources {\n        noCompress 'onnx', 'tflite', 'wasm', 'bin', 'mjs', 'task'\n    }\n"
                       + bg[insert_at:]
                   )
-                  open(build_gradle, 'w', encoding='utf-8').write(bg)
+          run_num = os.environ.get('RUN_NUMBER', '1')
+          run_att = os.environ.get('RUN_ATTEMPT', '1')
+          ver_code = int(run_num)
+          ver_name = f"1.0.{run_num}" if run_att == '1' else f"1.0.{run_num}.{run_att}"
+          bg = re.sub(r'(versionCode\s*=?\s*)\d+', rf'\g<1>{ver_code}', bg, count=1)
+          bg = re.sub(r'(versionName\s*=?\s*)["\'][^"\']*["\']', rf'\g<1>"{ver_name}"', bg, count=1)
+          open(build_gradle, 'w', encoding='utf-8').write(bg)
 
           # 4. Patch AndroidManifest.xml with media permissions, largeHeap & hardware acceleration
           manifest_path = 'android/app/src/main/AndroidManifest.xml'
@@ -384,6 +395,12 @@ jobs:
           set -euo pipefail
           APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK_PATH"
+          unzip -tq "$APK_PATH"
+          SHA="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          SIZE="$(du -h "$APK_PATH" | awk '{print $1}')"
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+          echo "APK_SHA256=$SHA" >> "$GITHUB_ENV"
+          echo "APK_SIZE=$SIZE" >> "$GITHUB_ENV"
           ls -lh "$APK_PATH"
 
       - name: Upload Offcut Debug APK
@@ -393,3 +410,32 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish GitHub Release (Direct Download APK)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN_NUM="${{ github.run_number }}"
+          RUN_ATT="${{ github.run_attempt }}"
+          VER_NAME="1.0.${RUN_NUM}"
+          if [ "$RUN_ATT" != "1" ]; then
+            VER_NAME="1.0.${RUN_NUM}.${RUN_ATT}"
+          fi
+          TAG="apk-v${VER_NAME}"
+          DIRECT_URL="https://github.com/${{ github.repository }}/releases/latest/download/app-debug.apk"
+
+          gh release create "$TAG" \
+            "$APK_PATH#app-debug.apk" \
+            --target "${{ github.sha }}" \
+            --title "Offcut v${VER_NAME}" \
+            --notes "Automated debug APK build from commit \`${{ github.sha }}\` (versionCode ${RUN_NUM}, SHA-256: \`${APK_SHA256}\`)." \
+            --latest
+
+          {
+            echo "## Offcut Android APK Ready"
+            echo "- **Version:** \`v${VER_NAME}\` (\`versionCode ${RUN_NUM}\`)"
+            echo "- **APK Size:** ${APK_SIZE}"
+            echo "- **SHA-256:** \`${APK_SHA256}\`"
+            echo "- **Direct Download URL:** ${DIRECT_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
