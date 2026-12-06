@@ -8,7 +8,7 @@ import { getState, useStore } from '../../lib/store';
 import { downloadBlob, formatClock, rgba } from '../../lib/util';
 import { Btn, cx, Field, IconBtn, Note, PanelHeader, Progress, Section, Segmented, Select, Slider } from '../ui';
 
-export function CaptionsPanel() {
+export function CaptionsPanel({ embedded }: { embedded?: boolean } = {}) {
   const job = useStore((s) => s.jobs.find((j) => j.id === 'captions'));
   const clips = useStore((s) => s.project.clips);
   const time = useStore((s) => s.time);
@@ -49,7 +49,7 @@ export function CaptionsPanel() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PanelHeader title="Captions" sub="Speech-to-text that runs on your device." />
+      {!embedded && <PanelHeader title="Captions" sub="Speech-to-text that runs on your device." />}
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain pb-4">
         <Section title="Auto captions">
           <div className="grid grid-cols-3 gap-1.5">

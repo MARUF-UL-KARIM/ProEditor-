@@ -32,6 +32,11 @@ export const DEFAULT_FILTERS: Filters = {
   highlights: 0,
   shadows: 0,
   vibrance: 0,
+  brilliance: 0,
+  clarity: 0,
+  blacks: 0,
+  whites: 0,
+  halation: 0,
 };
 
 export const DEFAULT_CROP: CropRect = { l: 0, r: 0, t: 0, b: 0 };
@@ -48,24 +53,44 @@ export const DEFAULT_SHAPE_MASK: ShapeMask = {
   invert: false,
 };
 
-export const DEFAULT_EFFECT: VideoEffect = { type: 'none', intensity: 60, speed: 50 };
+export const DEFAULT_EFFECT: VideoEffect = {
+  type: 'none',
+  intensity: 60,
+  speed: 50,
+  scattering: 55,
+  threshold: 45,
+  glowColor: '#ffffff',
+  preserveAlpha: true,
+};
 export const DEFAULT_BORDER: ClipBorder = { width: 0, color: '#ffffff' };
 export const DEFAULT_SHADOW: ClipShadow = { opacity: 0, blur: 18, x: 0, y: 8, color: '#000000' };
 
-export const VIDEO_EFFECTS: { id: VideoEffectType; name: string; glyph: string }[] = [
-  { id: 'none', name: 'Original', glyph: '○' },
-  { id: 'glitch', name: 'Glitch', glyph: '⚡' },
-  { id: 'vhs', name: 'VHS Tape', glyph: '▤' },
-  { id: 'pixelate', name: 'Mosaic', glyph: '▦' },
-  { id: 'mirror2', name: 'Mirror 2×', glyph: '◫' },
-  { id: 'mirror4', name: 'Mirror 4×', glyph: '⊞' },
-  { id: 'kaleido', name: 'Kaleidoscope', glyph: '✦' },
-  { id: 'edgeGlow', name: 'Neon Edge', glyph: '◈' },
-  { id: 'shake', name: 'Cam Shake', glyph: '≋' },
-  { id: 'flash', name: 'Beat Flash', glyph: '☀' },
-  { id: 'zoomPulse', name: 'Zoom Pulse', glyph: '◎' },
-  { id: 'halftone', name: 'Halftone', glyph: '◌' },
-  { id: 'fisheye', name: 'Fisheye', glyph: '◉' },
+export type EffectCategory = 'Shake' | 'Trending' | 'Retro' | 'Lens';
+export const EFFECT_CATEGORIES: ('All' | EffectCategory)[] = ['All', 'Shake', 'Trending', 'Retro', 'Lens'];
+
+export const VIDEO_EFFECTS: { id: VideoEffectType; name: string; glyph: string; category: EffectCategory; badge?: string }[] = [
+  { id: 'none', name: 'Original', glyph: '○', category: 'Trending' },
+  { id: 'glow', name: 'Node Glow', glyph: '✦', category: 'Trending', badge: 'Hot' },
+  { id: 'shake', name: 'Cam Shake', glyph: '≋', category: 'Shake', badge: 'Hot' },
+  { id: 'shakeH', name: 'Horiz Shake', glyph: '⇄', category: 'Shake' },
+  { id: 'shakeV', name: 'Vert Shake', glyph: '⇅', category: 'Shake' },
+  { id: 'shakeHard', name: 'Hard Shake', glyph: '⚡', category: 'Shake', badge: 'Hot' },
+  { id: 'shakeSlow', name: 'Handheld Drift', glyph: '〰', category: 'Shake' },
+  { id: 'flash', name: 'Beat Flash', glyph: '☀', category: 'Trending', badge: 'Hot' },
+  { id: 'strobe', name: 'Strobe Flash', glyph: '✦', category: 'Trending' },
+  { id: 'zoomPulse', name: 'Zoom Pulse', glyph: '◎', category: 'Trending', badge: 'Hot' },
+  { id: 'glitch', name: 'Glitch', glyph: '⚡', category: 'Trending', badge: 'Hot' },
+  { id: 'chromatic', name: 'Chromatic', glyph: '◈', category: 'Trending' },
+  { id: 'blurPulse', name: 'Blur Pulse', glyph: '◉', category: 'Trending' },
+  { id: 'vhs', name: 'VHS Tape', glyph: '▤', category: 'Retro', badge: 'Hot' },
+  { id: 'retroCam', name: 'Retro DV', glyph: '▦', category: 'Retro' },
+  { id: 'edgeGlow', name: 'Neon Edge', glyph: '◈', category: 'Retro' },
+  { id: 'halftone', name: 'Halftone', glyph: '◌', category: 'Retro' },
+  { id: 'pixelate', name: 'Mosaic', glyph: '▦', category: 'Lens' },
+  { id: 'mirror2', name: 'Mirror 2×', glyph: '◫', category: 'Lens' },
+  { id: 'mirror4', name: 'Mirror 4×', glyph: '⊞', category: 'Lens' },
+  { id: 'kaleido', name: 'Kaleidoscope', glyph: '✦', category: 'Lens' },
+  { id: 'fisheye', name: 'Fisheye', glyph: '◉', category: 'Lens' },
 ];
 
 export const VOICE_EFFECTS: { id: VoiceEffect; name: string }[] = [
@@ -256,62 +281,746 @@ export const CAPTION_STYLES: CaptionStyle[] = [
   { id: 'bnEditorial', name: 'বাংলা সাহিত্য', preview: ['শান্ত', 'সকাল'], style: { fontFamily: 'Noto Serif Bengali Variable', weight: 700, fontSize: 66, color: '#f4efe6', bgColor: '#12110e', bgOpacity: 0.72, bgPadding: 18, bgRadius: 12, highlight: 'color', highlightColor: '#f2c14e' }, clip: { animIn: 'fade', animDur: 0.18 } },
 ];
 
-export const LOOKS: { id: string; name: string; f: Partial<Filters> }[] = [
-  { id: 'none', name: 'Original', f: {} },
-  { id: 'vivid', name: 'Vivid', f: { contrast: 14, saturation: 30, sharpen: 20, vibrance: 25 } },
-  { id: 'film', name: 'Warm Film', f: { temperature: 24, contrast: 8, fade: 30, grain: 24, saturation: -8, shadows: 10 } },
-  { id: 'golden', name: 'Golden Hour', f: { temperature: 38, tint: 6, saturation: 14, brightness: 4, vignette: 22, highlights: 12 } },
-  { id: 'cool', name: 'Arctic', f: { temperature: -30, contrast: 10, saturation: -6 } },
-  { id: 'matte', name: 'Matte', f: { fade: 48, contrast: -8, saturation: -16, shadows: 14 } },
-  { id: 'punch', name: 'Punch', f: { contrast: 30, saturation: 12, vignette: 32, sharpen: 30, exposure: 8 } },
-  { id: 'mono', name: 'Mono', f: { saturation: -100, contrast: 18 } },
-  { id: 'noir', name: 'Noir', f: { saturation: -100, contrast: 44, vignette: 58, grain: 20, brightness: -6 } },
-  { id: 'vhs', name: 'VHS', f: { rgbSplit: 38, grain: 42, saturation: 18, fade: 22, contrast: -6 } },
-  { id: 'neon', name: 'Neon Night', f: { hue: -18, saturation: 42, contrast: 16, temperature: -12, rgbSplit: 12 } },
-  { id: 'dream', name: 'Dream', f: { blur: 5, brightness: 8, saturation: 14, fade: 24, vignette: 18, highlights: 18 } },
+export type FilterCategory =
+  | 'Popular'
+  | 'Portrait'
+  | 'Life'
+  | 'Movies'
+  | 'Retro'
+  | 'Food'
+  | 'Nature'
+  | 'Night'
+  | 'B&W';
+
+export const FILTER_CATEGORIES: ('All' | FilterCategory)[] = [
+  'Popular',
+  'All',
+  'Portrait',
+  'Life',
+  'Movies',
+  'Retro',
+  'Food',
+  'Nature',
+  'Night',
+  'B&W',
 ];
 
-export const TRANSITIONS: { id: TransitionType; name: string; glyph: string }[] = [
-  { id: 'crossfade', name: 'Cross dissolve', glyph: '◐' },
-  { id: 'dipBlack', name: 'Dip to black', glyph: '●' },
-  { id: 'dipWhite', name: 'Dip to white', glyph: '○' },
-  { id: 'slideLeft', name: 'Push left', glyph: '⇠' },
-  { id: 'slideRight', name: 'Push right', glyph: '⇢' },
-  { id: 'slideUp', name: 'Push up', glyph: '⇡' },
-  { id: 'slideDown', name: 'Push down', glyph: '⇣' },
-  { id: 'wipeRight', name: 'Wipe right', glyph: '▶' },
-  { id: 'wipeLeft', name: 'Wipe left', glyph: '◀' },
-  { id: 'wipeUp', name: 'Wipe up', glyph: '▲' },
-  { id: 'wipeDown', name: 'Wipe down', glyph: '▼' },
-  { id: 'zoomIn', name: 'Zoom in', glyph: '⊕' },
-  { id: 'zoomOut', name: 'Zoom out', glyph: '⊖' },
-  { id: 'blur', name: 'Blur', glyph: '≋' },
-  { id: 'spin', name: 'Spin', glyph: '↻' },
+export interface LookPreset {
+  id: string;
+  name: string;
+  category: FilterCategory;
+  popular?: boolean;
+  tags?: string[];
+  f: Partial<Filters>;
+  tone?: import('../types').LookTone;
+}
+
+export const ADJUST_FIELDS: { key: keyof Filters; label: string; min: number; max: number; group: 'light' | 'color' | 'detail' }[] = [
+  { key: 'exposure', label: 'Exposure', min: -100, max: 100, group: 'light' },
+  { key: 'brilliance', label: 'Brilliance', min: -100, max: 100, group: 'light' },
+  { key: 'brightness', label: 'Brightness', min: -100, max: 100, group: 'light' },
+  { key: 'contrast', label: 'Contrast', min: -100, max: 100, group: 'light' },
+  { key: 'highlights', label: 'Highlights', min: -100, max: 100, group: 'light' },
+  { key: 'shadows', label: 'Shadows', min: -100, max: 100, group: 'light' },
+  { key: 'whites', label: 'Whites', min: -100, max: 100, group: 'light' },
+  { key: 'blacks', label: 'Blacks', min: -100, max: 100, group: 'light' },
+  { key: 'saturation', label: 'Saturation', min: -100, max: 100, group: 'color' },
+  { key: 'vibrance', label: 'Vibrance', min: -100, max: 100, group: 'color' },
+  { key: 'temperature', label: 'Temp (Warmth)', min: -100, max: 100, group: 'color' },
+  { key: 'tint', label: 'Tint', min: -100, max: 100, group: 'color' },
+  { key: 'hue', label: 'Hue shift', min: -180, max: 180, group: 'color' },
+  { key: 'clarity', label: 'Clarity', min: -100, max: 100, group: 'detail' },
+  { key: 'sharpen', label: 'Sharpen', min: 0, max: 100, group: 'detail' },
+  { key: 'halation', label: 'Glow / Halation', min: 0, max: 100, group: 'detail' },
+  { key: 'fade', label: 'Fade', min: 0, max: 100, group: 'detail' },
+  { key: 'vignette', label: 'Vignette', min: 0, max: 100, group: 'detail' },
+  { key: 'grain', label: 'Film grain', min: 0, max: 100, group: 'detail' },
+  { key: 'rgbSplit', label: 'Chromatic / RGB', min: 0, max: 100, group: 'detail' },
+  { key: 'blur', label: 'Blur', min: 0, max: 100, group: 'detail' },
+];
+
+export const LOOKS: LookPreset[] = [
+  { id: 'none', name: 'Original', category: 'Popular', popular: true, f: {} },
+
+  // ── Popular Trending CapCut Filters ──
+  {
+    id: 'clear',
+    name: 'Clear',
+    category: 'Popular',
+    popular: true,
+    tags: ['crisp', 'hd', 'clean', 'vlog'],
+    f: { brilliance: 26, clarity: 30, sharpen: 26, contrast: 10, whites: 10, shadows: 14, vibrance: 16, temperature: -3 },
+    tone: { sCurve: 0.18, highlightTint: [0.02, 0.03, 0.04], shadowTint: [-0.01, 0.01, 0.03] },
+  },
+  {
+    id: 'clear2',
+    name: 'Clear II',
+    category: 'Popular',
+    popular: true,
+    tags: ['hd', 'uhd', '4k', 'sharp'],
+    f: { brilliance: 36, clarity: 42, sharpen: 38, contrast: 16, whites: 14, blacks: -10, vibrance: 22, saturation: 8 },
+    tone: { sCurve: 0.25, greenShift: 0.18, highlightTint: [0.02, 0.02, 0.04], shadowTint: [-0.02, 0.01, 0.04] },
+  },
+  {
+    id: 'uhd_crisp',
+    name: 'UHD Crisp',
+    category: 'Popular',
+    popular: true,
+    tags: ['4k', 'quality', 'detail', 'sharp'],
+    f: { brilliance: 28, clarity: 50, sharpen: 48, contrast: 18, blacks: -12, whites: 14, vibrance: 18 },
+    tone: { sCurve: 0.28, coolTint: 0.18 },
+  },
+  {
+    id: 'black_gold',
+    name: 'Black Gold',
+    category: 'Movies',
+    popular: true,
+    tags: ['dark', 'gold', 'luxury', 'trending', 'obsidian'],
+    f: { contrast: 28, exposure: -8, blacks: -24, shadows: -10, clarity: 26, sharpen: 20, temperature: 14, vignette: 32 },
+    tone: { sCurve: 0.36, goldPop: 0.92, shadowTint: [-0.03, -0.02, 0.01], highlightTint: [0.16, 0.10, -0.06], midTint: [0.03, 0.01, -0.04] },
+  },
+  {
+    id: 'teal_orange',
+    name: 'Teal & Orange',
+    category: 'Movies',
+    popular: true,
+    tags: ['cinema', 'blockbuster', 'lut'],
+    f: { contrast: 18, vibrance: 26, saturation: 10, clarity: 18, blacks: -12, highlights: -8, vignette: 18 },
+    tone: { sCurve: 0.28, tealOrange: 0.9, greenShift: 0.35, shadowTint: [-0.14, 0.05, 0.13], highlightTint: [0.15, 0.05, -0.09] },
+  },
+  {
+    id: 'oppenheimer',
+    name: 'Oppenheimer',
+    category: 'Movies',
+    popular: true,
+    tags: ['cinema', 'viral', 'dark', 'imax'],
+    f: { contrast: 26, exposure: -8, blacks: -20, highlights: 8, saturation: -18, vibrance: 16, clarity: 24, grain: 22, vignette: 32 },
+    tone: { sCurve: 0.38, tealOrange: 0.55, shadowTint: [-0.11, -0.01, 0.1], highlightTint: [0.16, 0.06, -0.07], midTint: [0.03, 0.0, -0.02] },
+  },
+  {
+    id: 'creamy',
+    name: 'Creamy',
+    category: 'Portrait',
+    popular: true,
+    tags: ['soft', 'milky', 'skin', 'aesthetic'],
+    f: { brightness: 12, exposure: 8, contrast: -12, shadows: 26, highlights: -12, fade: 22, saturation: -6, vibrance: 14, temperature: 10, tint: 6, halation: 24 },
+    tone: { sCurve: -0.08, warmGlow: 0.45, fadeColor: [0.08, 0.06, 0.05], shadowTint: [0.04, 0.02, 0.01], highlightTint: [0.07, 0.05, 0.02] },
+  },
+  {
+    id: 'koi',
+    name: 'Koi',
+    category: 'Portrait',
+    popular: true,
+    tags: ['rosy', 'glow', 'girl', 'beauty', 'soft'],
+    f: { exposure: 8, brightness: 8, contrast: -6, shadows: 18, temperature: 12, tint: 16, vibrance: 22, halation: 26, fade: 10 },
+    tone: { warmGlow: 0.72, sCurve: 0.08, shadowTint: [0.03, 0.01, 0.04], highlightTint: [0.12, 0.04, 0.04] },
+  },
+  {
+    id: 'moody_fall',
+    name: 'Moody Fall',
+    category: 'Nature',
+    popular: true,
+    tags: ['autumn', 'brown', 'amber', 'aesthetic'],
+    f: { contrast: 16, blacks: -12, shadows: -6, saturation: -18, vibrance: 16, temperature: 22, fade: 18, vignette: 26, clarity: 14 },
+    tone: { sCurve: 0.24, greenShift: -0.65, tealOrange: 0.3, fadeColor: [0.06, 0.04, 0.03], shadowTint: [-0.04, -0.02, 0.02], highlightTint: [0.13, 0.06, -0.06], midTint: [0.05, 0.01, -0.04] },
+  },
+  {
+    id: 'sunkissed',
+    name: 'Sunkissed',
+    category: 'Life',
+    popular: true,
+    tags: ['sun', 'summer', 'warm', 'beach', 'tan'],
+    f: { exposure: 6, contrast: 12, temperature: 32, tint: 10, vibrance: 28, saturation: 12, shadows: 14, halation: 30, vignette: 14 },
+    tone: { sCurve: 0.16, warmGlow: 0.65, shadowTint: [0.04, 0.01, -0.04], highlightTint: [0.16, 0.08, -0.05] },
+  },
+  {
+    id: 'golden_hour',
+    name: 'Golden Hour',
+    category: 'Life',
+    popular: true,
+    tags: ['sunset', 'warm', 'glow'],
+    f: { exposure: 8, temperature: 38, tint: 8, contrast: 10, saturation: 16, vibrance: 24, highlights: 12, shadows: 16, halation: 34, vignette: 18 },
+    tone: { sCurve: 0.15, warmGlow: 0.5, shadowTint: [0.05, 0.01, -0.04], highlightTint: [0.18, 0.09, -0.06] },
+  },
+  {
+    id: 'miami',
+    name: 'Miami',
+    category: 'Night',
+    popular: true,
+    tags: ['neon', 'summer', 'teal', 'pink'],
+    f: { contrast: 20, saturation: 26, vibrance: 30, brilliance: 16, blacks: -10, clarity: 16 },
+    tone: { sCurve: 0.24, tealOrange: 0.45, shadowTint: [-0.12, 0.1, 0.15], highlightTint: [0.16, -0.02, 0.09] },
+  },
+  {
+    id: 'cyberpunk',
+    name: 'Cyberpunk',
+    category: 'Night',
+    popular: true,
+    tags: ['sci-fi', 'neon', 'violet', 'cyan'],
+    f: { contrast: 30, saturation: 34, vibrance: 28, blacks: -20, clarity: 26, rgbSplit: 18, vignette: 28, halation: 20 },
+    tone: { sCurve: 0.34, shadowTint: [-0.14, 0.09, 0.19], highlightTint: [0.19, -0.05, 0.17], midTint: [0.02, -0.04, 0.06] },
+  },
+  {
+    id: 'kodak_portra',
+    name: 'Portra 400',
+    category: 'Retro',
+    popular: true,
+    tags: ['film', 'analog', 'kodak', 'skin'],
+    f: { exposure: 4, contrast: 8, shadows: 18, highlights: -8, saturation: -4, vibrance: 18, temperature: 12, fade: 18, grain: 22, halation: 18 },
+    tone: { sCurve: 0.14, warmGlow: 0.25, fadeColor: [0.04, 0.05, 0.04], shadowTint: [-0.03, 0.03, 0.02], highlightTint: [0.09, 0.05, -0.02] },
+  },
+  {
+    id: 'vhs',
+    name: 'VHS / DV',
+    category: 'Retro',
+    popular: true,
+    tags: ['90s', 'tape', 'camcorder', 'retro'],
+    f: { rgbSplit: 40, grain: 42, fade: 26, contrast: -6, saturation: 14, blur: 3, halation: 16 },
+    tone: { sCurve: 0.05, fadeColor: [0.06, 0.05, 0.09], shadowTint: [-0.04, 0.02, 0.08], highlightTint: [0.06, 0.04, -0.03] },
+  },
+  {
+    id: 'noir',
+    name: 'Noir',
+    category: 'B&W',
+    popular: true,
+    tags: ['bw', 'cinema', 'dark', 'monochrome'],
+    f: { contrast: 40, blacks: -20, whites: 18, clarity: 26, vignette: 48, grain: 26 },
+    tone: { sCurve: 0.42, monoStrength: 1, bwMix: [0.32, 0.56, 0.12] },
+  },
+
+  // ── Portrait ──
+  {
+    id: 'sakura',
+    name: 'Sakura',
+    category: 'Portrait',
+    tags: ['pink', 'cherry', 'spring', 'aesthetic'],
+    f: { exposure: 10, brightness: 8, contrast: -8, tint: 24, saturation: -4, vibrance: 18, fade: 16, halation: 28 },
+    tone: { warmGlow: 0.55, fadeColor: [0.09, 0.05, 0.07], shadowTint: [0.02, 0.02, 0.06], highlightTint: [0.14, 0.05, 0.09] },
+  },
+  {
+    id: 'peach',
+    name: 'Peach',
+    category: 'Portrait',
+    f: { brightness: 8, contrast: -4, shadows: 16, temperature: 14, tint: 14, vibrance: 18, fade: 12, halation: 20 },
+    tone: { warmGlow: 0.45, shadowTint: [0.05, 0.01, 0.02], highlightTint: [0.1, 0.04, 0.02], fadeColor: [0.07, 0.04, 0.04] },
+  },
+  {
+    id: 'ivory',
+    name: 'Ivory',
+    category: 'Portrait',
+    f: { exposure: 10, brightness: 6, contrast: -6, whites: 14, shadows: 18, saturation: -10, vibrance: 10, temperature: -4, clarity: 8 },
+    tone: { coolTint: 0.15, shadowTint: [0.01, 0.02, 0.04], highlightTint: [0.05, 0.05, 0.06] },
+  },
+  {
+    id: 'soda',
+    name: 'Soda',
+    category: 'Portrait',
+    f: { exposure: 6, brilliance: 20, contrast: 4, vibrance: 22, temperature: -10, tint: 8, clarity: 16 },
+    tone: { coolTint: 0.2, shadowTint: [-0.05, 0.04, 0.08], highlightTint: [0.08, 0.03, 0.06] },
+  },
+  {
+    id: 'milk_tea',
+    name: 'Milk Tea',
+    category: 'Portrait',
+    tags: ['soft', 'beige', 'cafe', 'korea'],
+    f: { brightness: 6, contrast: -10, saturation: -20, temperature: 18, fade: 26, shadows: 16, halation: 14 },
+    tone: { fadeColor: [0.09, 0.07, 0.05], shadowTint: [0.04, 0.02, 0.0], highlightTint: [0.09, 0.06, 0.03] },
+  },
+  {
+    id: 'velvet',
+    name: 'Velvet',
+    category: 'Portrait',
+    f: { contrast: 14, blacks: -12, shadows: 8, saturation: -8, vibrance: 16, tint: 10, vignette: 24, fade: 14 },
+    tone: { sCurve: 0.2, fadeColor: [0.07, 0.03, 0.04], shadowTint: [0.04, -0.02, 0.03], highlightTint: [0.09, 0.04, 0.01] },
+  },
+  {
+    id: 'bronze',
+    name: 'Bronze',
+    category: 'Portrait',
+    f: { contrast: 12, temperature: 26, tint: 6, vibrance: 14, saturation: 6, shadows: 10, blacks: -8, vignette: 18 },
+    tone: { sCurve: 0.16, warmGlow: 0.35, shadowTint: [0.04, 0.0, -0.05], highlightTint: [0.12, 0.07, -0.04] },
+  },
+
+  // ── Life ──
+  {
+    id: 'natural',
+    name: 'Natural',
+    category: 'Life',
+    f: { brilliance: 16, contrast: 8, vibrance: 18, saturation: 6, temperature: 6, clarity: 12, shadows: 10 },
+    tone: { sCurve: 0.12 },
+  },
+  {
+    id: 'fresh',
+    name: 'Fresh',
+    category: 'Life',
+    f: { exposure: 8, brilliance: 22, vibrance: 26, saturation: 12, temperature: -8, shadows: 14, clarity: 18 },
+    tone: { greenShift: 0.25, shadowTint: [-0.04, 0.03, 0.05], highlightTint: [0.03, 0.05, 0.04] },
+  },
+  {
+    id: 'paris',
+    name: 'Paris',
+    category: 'Life',
+    tags: ['chic', 'editorial', 'soft', 'clean'],
+    f: { contrast: -4, saturation: -14, vibrance: 12, temperature: 6, fade: 16, clarity: 12, shadows: 12 },
+    tone: { fadeColor: [0.05, 0.05, 0.06], shadowTint: [-0.02, 0.01, 0.03], highlightTint: [0.06, 0.04, 0.02] },
+  },
+  {
+    id: 'warm_cozy',
+    name: 'Warm Cozy',
+    category: 'Life',
+    f: { exposure: 4, temperature: 24, contrast: 8, shadows: 14, fade: 14, halation: 24, vignette: 14 },
+    tone: { sCurve: 0.1, warmGlow: 0.35, fadeColor: [0.06, 0.04, 0.02] },
+  },
+  {
+    id: 'carmel',
+    name: 'Carmel',
+    category: 'Life',
+    f: { contrast: 10, temperature: 24, saturation: -6, vibrance: 16, fade: 18, shadows: 10, vignette: 16 },
+    tone: { sCurve: 0.15, fadeColor: [0.07, 0.04, 0.02], shadowTint: [0.03, 0.0, -0.03], highlightTint: [0.12, 0.06, -0.04] },
+  },
+  {
+    id: 'latte',
+    name: 'Latte',
+    category: 'Life',
+    f: { brightness: 4, contrast: -6, saturation: -18, vibrance: 10, temperature: 20, fade: 28, shadows: 14 },
+    tone: { fadeColor: [0.08, 0.06, 0.04], shadowTint: [0.04, 0.02, -0.01], highlightTint: [0.09, 0.06, 0.01] },
+  },
+  {
+    id: 'nordic',
+    name: 'Nordic',
+    category: 'Life',
+    f: { contrast: 10, saturation: -24, vibrance: 8, temperature: -18, clarity: 20, fade: 14, blacks: -6 },
+    tone: { sCurve: 0.14, coolTint: 0.35, fadeColor: [0.03, 0.04, 0.06], shadowTint: [-0.06, 0.0, 0.06], highlightTint: [0.02, 0.03, 0.05] },
+  },
+  {
+    id: 'bloom',
+    name: 'Bloom',
+    category: 'Life',
+    f: { brightness: 8, contrast: -8, saturation: 10, vibrance: 18, highlights: 14, fade: 16, halation: 50, vignette: 12 },
+    tone: { warmGlow: 0.25, highlightTint: [0.1, 0.06, 0.05], shadowTint: [0.02, 0.01, 0.04] },
+  },
+
+  // ── Movies ──
+  {
+    id: 'dune',
+    name: 'Dune',
+    category: 'Movies',
+    f: { contrast: 20, saturation: -24, vibrance: 14, temperature: 32, blacks: -14, clarity: 20, grain: 16, vignette: 24 },
+    tone: { sCurve: 0.26, greenShift: -0.45, shadowTint: [0.03, -0.01, -0.05], highlightTint: [0.16, 0.09, -0.06] },
+  },
+  {
+    id: 'neo_tokyo',
+    name: 'Neo Tokyo',
+    category: 'Movies',
+    f: { contrast: 24, blacks: -16, saturation: 12, vibrance: 24, clarity: 20, halation: 28, vignette: 24 },
+    tone: { sCurve: 0.3, tealOrange: 0.65, greenShift: 0.4, shadowTint: [-0.14, 0.07, 0.13], highlightTint: [0.15, 0.06, -0.05] },
+  },
+  {
+    id: 'hk90',
+    name: 'Hong Kong 90s',
+    category: 'Movies',
+    f: { contrast: 16, blacks: -10, saturation: 8, vibrance: 18, tint: -16, fade: 18, grain: 26, halation: 36, vignette: 28 },
+    tone: { sCurve: 0.22, greenShift: 0.4, fadeColor: [0.02, 0.05, 0.04], shadowTint: [-0.1, 0.08, 0.05], highlightTint: [0.14, 0.08, -0.06] },
+  },
+  {
+    id: 'gotham',
+    name: 'Gotham',
+    category: 'Movies',
+    tags: ['dark', 'batman', 'gritty', 'thriller'],
+    f: { exposure: -10, contrast: 32, blacks: -22, saturation: -30, temperature: -16, clarity: 28, grain: 22, vignette: 36 },
+    tone: { sCurve: 0.38, coolTint: 0.4, shadowTint: [-0.08, -0.02, 0.08], highlightTint: [0.04, 0.05, 0.07] },
+  },
+  {
+    id: 'blockbuster',
+    name: 'Blockbuster',
+    category: 'Movies',
+    f: { contrast: 28, brilliance: 14, blacks: -16, whites: 10, clarity: 26, vibrance: 18, vignette: 24 },
+    tone: { sCurve: 0.32, tealOrange: 0.6, shadowTint: [-0.1, 0.02, 0.09], highlightTint: [0.1, 0.05, -0.03] },
+  },
+  {
+    id: 'dreamland',
+    name: 'Dreamland',
+    category: 'Movies',
+    f: { contrast: 12, saturation: 24, vibrance: 24, halation: 40, shadows: 12, vignette: 20 },
+    tone: { sCurve: 0.16, warmGlow: 0.35, shadowTint: [0.04, -0.03, 0.14], highlightTint: [0.13, 0.07, -0.04] },
+  },
+
+  // ── Retro ──
+  {
+    id: 'kodak_gold',
+    name: 'Kodak Gold',
+    category: 'Retro',
+    f: { contrast: 12, temperature: 24, tint: -4, saturation: 10, vibrance: 18, fade: 18, grain: 24, halation: 22 },
+    tone: { sCurve: 0.16, warmGlow: 0.35, fadeColor: [0.06, 0.05, 0.02], shadowTint: [-0.02, 0.02, -0.02], highlightTint: [0.14, 0.09, -0.05] },
+  },
+  {
+    id: 'film_1998',
+    name: 'Film 1998',
+    category: 'Retro',
+    tags: ['35mm', 'nostalgic', 'analog', '90s'],
+    f: { contrast: 10, temperature: 16, saturation: -10, vibrance: 16, fade: 26, grain: 30, halation: 24, vignette: 24 },
+    tone: { sCurve: 0.14, greenShift: 0.2, fadeColor: [0.05, 0.06, 0.04], shadowTint: [-0.04, 0.04, 0.02], highlightTint: [0.12, 0.07, -0.04] },
+  },
+  {
+    id: 'fuji_velvia',
+    name: 'Fuji Velvia',
+    category: 'Retro',
+    f: { contrast: 24, saturation: 28, vibrance: 24, blacks: -14, clarity: 18, grain: 14 },
+    tone: { sCurve: 0.28, greenShift: 0.25, shadowTint: [-0.04, 0.03, 0.07], highlightTint: [0.09, 0.03, -0.02] },
+  },
+  {
+    id: 'ccd_2000',
+    name: '2000s CCD',
+    category: 'Retro',
+    f: { contrast: 18, saturation: -4, vibrance: 16, temperature: -10, tint: -8, highlights: 14, fade: 12, grain: 20, halation: 28 },
+    tone: { sCurve: 0.18, coolTint: 0.2, fadeColor: [0.03, 0.06, 0.06], shadowTint: [-0.07, 0.04, 0.07], highlightTint: [0.06, 0.07, 0.03] },
+  },
+  {
+    id: 'sepia_90s',
+    name: '90s Sepia',
+    category: 'Retro',
+    f: { contrast: 8, saturation: -52, temperature: 38, tint: 6, fade: 28, grain: 28, vignette: 32 },
+    tone: { sCurve: 0.12, fadeColor: [0.09, 0.06, 0.03], shadowTint: [0.06, 0.02, -0.04], highlightTint: [0.12, 0.08, 0.01] },
+  },
+  {
+    id: 'polaroid',
+    name: 'Instant',
+    category: 'Retro',
+    f: { contrast: 4, saturation: -14, vibrance: 12, fade: 34, shadows: 14, grain: 22, vignette: 22 },
+    tone: { fadeColor: [0.07, 0.07, 0.05], shadowTint: [-0.05, 0.04, 0.05], highlightTint: [0.1, 0.07, -0.02] },
+  },
+
+  // ── Food ──
+  {
+    id: 'delicious',
+    name: 'Delicious',
+    category: 'Food',
+    f: { brilliance: 20, contrast: 12, saturation: 24, vibrance: 24, temperature: 16, clarity: 24, sharpen: 26, shadows: 12 },
+    tone: { sCurve: 0.16, warmGlow: 0.3, highlightTint: [0.09, 0.05, -0.03] },
+  },
+  {
+    id: 'warm_table',
+    name: 'Warm Table',
+    category: 'Food',
+    f: { exposure: 6, temperature: 28, tint: 4, contrast: 8, saturation: 14, shadows: 14, halation: 20, vignette: 14 },
+    tone: { sCurve: 0.12, warmGlow: 0.3, shadowTint: [0.04, 0.01, -0.03], highlightTint: [0.12, 0.07, -0.04] },
+  },
+  {
+    id: 'crisp_bites',
+    name: 'Crisp Bites',
+    category: 'Food',
+    f: { brilliance: 28, clarity: 34, sharpen: 32, contrast: 14, vibrance: 26, whites: 10 },
+    tone: { sCurve: 0.2 },
+  },
+  {
+    id: 'matcha',
+    name: 'Matcha',
+    category: 'Food',
+    f: { brightness: 6, contrast: 4, saturation: -4, vibrance: 22, tint: -16, fade: 14, shadows: 16 },
+    tone: { greenShift: 0.3, fadeColor: [0.04, 0.06, 0.04], shadowTint: [-0.04, 0.05, 0.0], highlightTint: [0.05, 0.07, 0.02] },
+  },
+
+  // ── Nature ──
+  {
+    id: 'autumn_maple',
+    name: 'Autumn Maple',
+    category: 'Nature',
+    tags: ['fall', 'orange', 'foliage', 'forest'],
+    f: { contrast: 18, temperature: 28, saturation: 12, vibrance: 22, clarity: 16, blacks: -10, vignette: 20 },
+    tone: { sCurve: 0.2, greenShift: -0.95, warmGlow: 0.35, highlightTint: [0.15, 0.06, -0.05] },
+  },
+  {
+    id: 'tuscany',
+    name: 'Tuscany',
+    category: 'Nature',
+    tags: ['italy', 'travel', 'sun', 'blue sky'],
+    f: { exposure: 4, contrast: 14, brilliance: 16, temperature: 16, vibrance: 26, clarity: 18, shadows: 12 },
+    tone: { sCurve: 0.18, greenShift: -0.35, tealOrange: 0.35, highlightTint: [0.12, 0.07, -0.04] },
+  },
+  {
+    id: 'emerald',
+    name: 'Emerald',
+    category: 'Nature',
+    f: { contrast: 16, vibrance: 24, saturation: 10, tint: -12, clarity: 22, blacks: -10, vignette: 18 },
+    tone: { sCurve: 0.22, greenShift: 0.75, shadowTint: [-0.08, 0.04, 0.04], highlightTint: [0.06, 0.07, -0.02] },
+  },
+  {
+    id: 'alpine',
+    name: 'Alpine',
+    category: 'Nature',
+    f: { brilliance: 20, clarity: 30, sharpen: 24, contrast: 14, temperature: -18, whites: 12, vibrance: 18 },
+    tone: { sCurve: 0.18, coolTint: 0.35, shadowTint: [-0.07, 0.01, 0.09], highlightTint: [0.03, 0.05, 0.07] },
+  },
+  {
+    id: 'sunset',
+    name: 'Sunset',
+    category: 'Nature',
+    f: { contrast: 14, temperature: 32, tint: 16, saturation: 22, vibrance: 24, halation: 30, vignette: 20 },
+    tone: { sCurve: 0.2, warmGlow: 0.45, shadowTint: [0.06, -0.03, 0.08], highlightTint: [0.18, 0.06, -0.04] },
+  },
+  {
+    id: 'mist',
+    name: 'Mist',
+    category: 'Nature',
+    f: { contrast: -10, saturation: -22, temperature: -12, fade: 30, shadows: 18, highlights: -10, halation: 24 },
+    tone: { coolTint: 0.2, fadeColor: [0.06, 0.07, 0.09], shadowTint: [-0.05, 0.01, 0.07], highlightTint: [0.04, 0.05, 0.07] },
+  },
+
+  // ── Night ──
+  {
+    id: 'neon_night',
+    name: 'Neon Night',
+    category: 'Night',
+    f: { hue: -14, contrast: 22, saturation: 36, vibrance: 28, blacks: -14, rgbSplit: 14, halation: 26 },
+    tone: { sCurve: 0.26, shadowTint: [-0.08, 0.02, 0.15], highlightTint: [0.16, -0.02, 0.12] },
+  },
+  {
+    id: 'midnight',
+    name: 'Midnight',
+    category: 'Night',
+    f: { exposure: -8, contrast: 22, blacks: -16, saturation: -14, temperature: -24, clarity: 20, vignette: 34 },
+    tone: { sCurve: 0.3, coolTint: 0.45, shadowTint: [-0.1, -0.02, 0.14], highlightTint: [0.02, 0.04, 0.09] },
+  },
+  {
+    id: 'vapor',
+    name: 'Vaporwave',
+    category: 'Night',
+    f: { contrast: 14, saturation: 28, tint: 24, fade: 18, rgbSplit: 14, halation: 24 },
+    tone: { fadeColor: [0.06, 0.02, 0.1], shadowTint: [-0.1, 0.08, 0.16], highlightTint: [0.18, 0.02, 0.14] },
+  },
+  {
+    id: 'cyber_matrix',
+    name: 'Cyber Matrix',
+    category: 'Night',
+    tags: ['green', 'dark', 'scifi', 'hacker'],
+    f: { contrast: 26, blacks: -18, saturation: -12, tint: -28, clarity: 24, grain: 16, vignette: 30 },
+    tone: { sCurve: 0.32, greenShift: 0.85, shadowTint: [-0.08, 0.12, 0.02], highlightTint: [0.02, 0.14, 0.03] },
+  },
+
+  // ── B&W ──
+  {
+    id: 'mono',
+    name: 'Classic B&W',
+    category: 'B&W',
+    f: { contrast: 18, clarity: 16 },
+    tone: { sCurve: 0.18, monoStrength: 1, bwMix: [0.299, 0.587, 0.114] },
+  },
+  {
+    id: 'leica_bw',
+    name: 'Leica Mono',
+    category: 'B&W',
+    f: { contrast: 32, blacks: -16, whites: 16, clarity: 32, sharpen: 22, grain: 14 },
+    tone: { sCurve: 0.36, monoStrength: 1, bwMix: [0.36, 0.52, 0.12] },
+  },
+  {
+    id: 'faded_bw',
+    name: 'Faded Ink',
+    category: 'B&W',
+    f: { contrast: 10, fade: 34, shadows: 12, grain: 30, vignette: 24 },
+    tone: { sCurve: 0.12, monoStrength: 1, bwMix: [0.28, 0.58, 0.14], fadeColor: [0.08, 0.08, 0.08] },
+  },
+];
+
+// Legacy aliases so projects saved before CapCut filter expansion still render identically
+const LEGACY_LOOK_MAP: Record<string, Partial<LookPreset>> = {
+  vivid: { f: { contrast: 14, saturation: 30, sharpen: 20, vibrance: 25 } },
+  film: { f: { temperature: 24, contrast: 8, fade: 30, grain: 24, saturation: -8, shadows: 10 } },
+  golden: { f: { temperature: 38, tint: 6, saturation: 14, brightness: 4, vignette: 22, highlights: 12 } },
+  cool: { f: { temperature: -30, contrast: 10, saturation: -6 } },
+  matte: { f: { fade: 48, contrast: -8, saturation: -16, shadows: 14 } },
+  punch: { f: { contrast: 30, saturation: 12, vignette: 32, sharpen: 30, exposure: 8 } },
+  neon: { f: { hue: -18, saturation: 42, contrast: 16, temperature: -12, rgbSplit: 12 } },
+  dream: { f: { blur: 5, brightness: 8, saturation: 14, fade: 24, vignette: 18, highlights: 18, halation: 30 } },
+};
+
+const CUSTOM_LOOKS_KEY = 'offcut.customLooks.v1';
+let customLooksCache: LookPreset[] | null = null;
+
+export function getCustomLooks(): LookPreset[] {
+  if (customLooksCache) return customLooksCache;
+  try {
+    const raw = localStorage.getItem(CUSTOM_LOOKS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as LookPreset[]) : [];
+    customLooksCache = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    customLooksCache = [];
+  }
+  return customLooksCache;
+}
+
+export function saveCustomLook(name: string, f: Partial<Filters>, baseLookId?: string): LookPreset {
+  const base = findLookPreset(baseLookId);
+  const preset: LookPreset = {
+    id: `cust_${Date.now().toString(36)}`,
+    name: name.trim() || 'Custom Look',
+    category: 'Popular',
+    f: { ...f },
+    tone: base?.tone ? { ...base.tone } : undefined,
+  };
+  const next = [preset, ...getCustomLooks()].slice(0, 32);
+  customLooksCache = next;
+  try {
+    localStorage.setItem(CUSTOM_LOOKS_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+  return preset;
+}
+
+export function deleteCustomLook(id: string): LookPreset[] {
+  const next = getCustomLooks().filter((l) => l.id !== id);
+  customLooksCache = next;
+  try {
+    localStorage.setItem(CUSTOM_LOOKS_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+  return next;
+}
+
+export function findLookPreset(lookId: string | undefined): LookPreset | undefined {
+  if (!lookId || lookId === 'none' || lookId === 'custom') return undefined;
+  const hit = LOOKS.find((l) => l.id === lookId);
+  if (hit) return hit;
+  const custom = getCustomLooks().find((l) => l.id === lookId);
+  if (custom) return custom;
+  const leg = LEGACY_LOOK_MAP[lookId];
+  if (leg) return { id: lookId, name: lookId, category: 'Popular', f: leg.f ?? {}, tone: leg.tone };
+  return undefined;
+}
+
+export interface ResolvedGrade {
+  filters: Filters;
+  shadowTint: [number, number, number];
+  highlightTint: [number, number, number];
+  midTint: [number, number, number];
+  fadeColor: [number, number, number];
+  sCurve: number;
+  tealOrange: number;
+  monoStrength: number;
+  bwMix: [number, number, number];
+  goldPop: number;
+  greenShift: number;
+  warmGlow: number;
+  coolTint: number;
+}
+
+/** Combine CapCut Filter preset (scaled by lookIntensity 0..100) + manual Adjust sliders cleanly. */
+export function resolveClipGrade(lookId: string | undefined, lookIntensity: number | undefined, manual: Filters): ResolvedGrade {
+  const preset = findLookPreset(lookId);
+  const k = preset ? Math.max(0, Math.min(1, (lookIntensity ?? 100) / 100)) : 0;
+  const pf = preset?.f ?? {};
+  const tone = preset?.tone ?? {};
+  const add = (key: keyof Filters) => (manual[key] ?? 0) + (pf[key] ?? 0) * k;
+  const filters: Filters = {
+    brightness: add('brightness'),
+    contrast: add('contrast'),
+    saturation: add('saturation'),
+    temperature: add('temperature'),
+    tint: add('tint'),
+    hue: add('hue'),
+    fade: add('fade'),
+    blur: add('blur'),
+    sharpen: add('sharpen'),
+    vignette: add('vignette'),
+    grain: add('grain'),
+    rgbSplit: add('rgbSplit'),
+    exposure: add('exposure'),
+    highlights: add('highlights'),
+    shadows: add('shadows'),
+    vibrance: add('vibrance'),
+    brilliance: add('brilliance'),
+    clarity: add('clarity'),
+    blacks: add('blacks'),
+    whites: add('whites'),
+    halation: add('halation'),
+  };
+  const scale3 = (v?: [number, number, number]): [number, number, number] => (v ? [v[0] * k, v[1] * k, v[2] * k] : [0, 0, 0]);
+  const fc = tone.fadeColor ?? [0.13, 0.13, 0.13];
+  const baseFade = [0.13, 0.13, 0.13] as const;
+  return {
+    filters,
+    shadowTint: scale3(tone.shadowTint),
+    highlightTint: scale3(tone.highlightTint),
+    midTint: scale3(tone.midTint),
+    fadeColor: [baseFade[0] + (fc[0] - baseFade[0]) * k, baseFade[1] + (fc[1] - baseFade[1]) * k, baseFade[2] + (fc[2] - baseFade[2]) * k],
+    sCurve: (tone.sCurve ?? 0) * k,
+    tealOrange: (tone.tealOrange ?? 0) * k,
+    monoStrength: (tone.monoStrength ?? 0) * k,
+    bwMix: tone.bwMix ?? [0.299, 0.587, 0.114],
+    goldPop: (tone.goldPop ?? 0) * k,
+    greenShift: (tone.greenShift ?? 0) * k,
+    warmGlow: (tone.warmGlow ?? 0) * k,
+    coolTint: (tone.coolTint ?? 0) * k,
+  };
+}
+
+export type TransitionCategory = 'Popular' | 'Shake' | 'Camera' | 'Wipe' | 'Basic';
+export const TRANSITION_CATEGORIES: ('All' | TransitionCategory)[] = ['All', 'Popular', 'Shake', 'Camera', 'Wipe', 'Basic'];
+
+export const TRANSITIONS: { id: TransitionType; name: string; glyph: string; category: TransitionCategory; popular?: boolean }[] = [
+  { id: 'pullIn', name: 'Pull In', glyph: '⊕', category: 'Camera', popular: true },
+  { id: 'pullOut', name: 'Pull Out', glyph: '⊖', category: 'Camera', popular: true },
+  { id: 'shake', name: 'Shake', glyph: '≋', category: 'Shake', popular: true },
+  { id: 'flashShake', name: 'Flash Shake', glyph: '⚡', category: 'Shake', popular: true },
+  { id: 'zoomShake', name: 'Zoom Shake', glyph: '◎', category: 'Shake', popular: true },
+  { id: 'glitchShake', name: 'Glitch Shake', glyph: '❖', category: 'Shake', popular: true },
+  { id: 'camShake', name: 'Cam Shake', glyph: '〰', category: 'Shake' },
+  { id: 'shakeH', name: 'Horiz Shake', glyph: '⇄', category: 'Shake' },
+  { id: 'shakeV', name: 'Vert Shake', glyph: '⇅', category: 'Shake' },
+  { id: 'rotateShake', name: 'Rotate Shake', glyph: '↻', category: 'Shake' },
+  { id: 'whipLeft', name: 'Whip Left', glyph: '⇠', category: 'Camera', popular: true },
+  { id: 'whipRight', name: 'Whip Right', glyph: '⇢', category: 'Camera', popular: true },
+  { id: 'flash', name: 'Camera Flash', glyph: '☀', category: 'Camera', popular: true },
+  { id: 'zoomIn', name: 'Zoom In', glyph: '⊕', category: 'Camera' },
+  { id: 'zoomOut', name: 'Zoom Out', glyph: '⊖', category: 'Camera' },
+  { id: 'blur', name: 'Blur Mix', glyph: '≋', category: 'Camera', popular: true },
+  { id: 'spin', name: 'Spin', glyph: '↻', category: 'Camera' },
+  { id: 'rotateIn', name: 'Rotate In', glyph: '⟲', category: 'Camera' },
+  { id: 'crossfade', name: 'Cross Dissolve', glyph: '◐', category: 'Basic', popular: true },
+  { id: 'dipBlack', name: 'Mix Black', glyph: '●', category: 'Basic' },
+  { id: 'dipWhite', name: 'Mix White', glyph: '○', category: 'Basic' },
+  { id: 'slideLeft', name: 'Push Left', glyph: '⇠', category: 'Wipe' },
+  { id: 'slideRight', name: 'Push Right', glyph: '⇢', category: 'Wipe' },
+  { id: 'slideUp', name: 'Push Up', glyph: '⇡', category: 'Wipe' },
+  { id: 'slideDown', name: 'Push Down', glyph: '⇣', category: 'Wipe' },
+  { id: 'wipeRight', name: 'Wipe Right', glyph: '▶', category: 'Wipe' },
+  { id: 'wipeLeft', name: 'Wipe Left', glyph: '◀', category: 'Wipe' },
+  { id: 'wipeUp', name: 'Wipe Up', glyph: '▲', category: 'Wipe' },
+  { id: 'wipeDown', name: 'Wipe Down', glyph: '▼', category: 'Wipe' },
 ];
 
 export const CLIP_ANIMS: { id: ClipAnim; name: string }[] = [
   { id: 'none', name: 'None' },
   { id: 'fade', name: 'Fade' },
-  { id: 'pop', name: 'Pop' },
+  { id: 'pop', name: 'Pop Up' },
   { id: 'bounce', name: 'Bounce' },
-  { id: 'slideUp', name: 'Slide up' },
-  { id: 'slideDown', name: 'Slide down' },
-  { id: 'slideLeft', name: 'Slide left' },
-  { id: 'slideRight', name: 'Slide right' },
-  { id: 'zoom', name: 'Zoom' },
+  { id: 'shakeIn', name: 'Shake' },
+  { id: 'swing', name: 'Swing' },
+  { id: 'flip', name: '3D Flip' },
+  { id: 'zoom', name: 'Zoom In' },
   { id: 'spin', name: 'Spin' },
-  { id: 'blur', name: 'Blur' },
+  { id: 'blur', name: 'Focus Blur' },
+  { id: 'slideUp', name: 'Slide Up' },
+  { id: 'slideDown', name: 'Slide Down' },
+  { id: 'slideLeft', name: 'Slide Left' },
+  { id: 'slideRight', name: 'Slide Right' },
+  { id: 'wipeRight', name: 'Wipe Right' },
   { id: 'typewriter', name: 'Typewriter' },
 ];
 
 export const LOOP_ANIMS: { id: LoopAnim; name: string }[] = [
   { id: 'none', name: 'None' },
-  { id: 'pulse', name: 'Pulse' },
+  { id: 'shake', name: 'Cam Shake' },
+  { id: 'shakeH', name: 'Horiz Shake' },
+  { id: 'shakeV', name: 'Vert Shake' },
+  { id: 'wobble', name: 'Wobble' },
+  { id: 'glitch', name: 'Glitch Jitter' },
+  { id: 'pulse', name: 'Beat Pulse' },
+  { id: 'swing', name: 'Pendulum' },
   { id: 'float', name: 'Float' },
-  { id: 'swing', name: 'Swing' },
   { id: 'spin', name: 'Spin 360°' },
-  { id: 'shake', name: 'Shake' },
-  { id: 'blink', name: 'Blink' },
+  { id: 'blink', name: 'Flash Blink' },
 ];
 
 export const CANVAS_PRESETS: { id: string; label: string; hint: string; w: number; h: number }[] = [

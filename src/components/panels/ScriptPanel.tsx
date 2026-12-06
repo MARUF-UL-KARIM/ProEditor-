@@ -1,4 +1,4 @@
-import { Play, Trash2 } from 'lucide-react';
+import { Play, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { API_DOCS, REMOTE_KEY } from '../../lib/api';
 import { Btn, cx, Note, PanelHeader, Section, Toggle } from '../ui';
@@ -50,7 +50,7 @@ return \`\${out.width}×\${out.height} \${out.videoCodec} in \${out.seconds.toFi
   },
 ];
 
-export function ScriptPanel() {
+export function ScriptPanel({ onClose }: { onClose?: () => void } = {}) {
   const [code, setCode] = useState(EXAMPLES[0].code);
   const [log, setLog] = useState<{ ok: boolean; text: string }[]>([]);
   const [busy, setBusy] = useState(false);
@@ -79,7 +79,17 @@ export function ScriptPanel() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PanelHeader title="Script" sub="Drive the editor with code — from here, the devtools console, or another app." />
+      <PanelHeader
+        title="Automation Script"
+        sub="Drive the editor with code — from here, the devtools console, or another app."
+        right={
+          onClose ? (
+            <Btn size="sm" variant="ghost" onClick={onClose} aria-label="Close script panel">
+              <X size={13} /> Close
+            </Btn>
+          ) : undefined
+        }
+      />
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain pb-4">
         <Section title="Console">
           <div className="scroll-thin -mx-1 flex gap-1.5 overflow-x-auto px-1 pb-0.5">

@@ -1,0 +1,12 @@
+{
+  "appId": "app.offcut.editor",
+  "appName": "Offcut",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  }
+}

@@ -143,6 +143,11 @@ let eState = new Uint8Array(0);
 let eQueue = new Int32Array(0);
 const eHist = new Int32Array(64);
 let eAllEdges = new Int32Array(0);
+let eGridHead = new Int32Array(0);
+let eGridNext = new Int32Array(0);
+let eGridX = new Float32Array(0);
+let eGridY = new Float32Array(0);
+const eCursors = new Int32Array(8);
 
 /**
  * Detect edges strictly inside the tracking circle using a fast chroma-aware Canny pipeline
@@ -552,21 +557,32 @@ export function detectEdgesInCircle(
   const minDist = opts.minDist ?? autoMinDist;
   const d2Min = minDist * minDist;
   const cell = Math.max(1, minDist);
-  const gw = Math.ceil(w / cell) + 1;
-  const gh = Math.ceil(h / cell) + 1;
+  const gOx = x0 - cell;
+  const gOy = y0 - cell;
+  const gw = Math.ceil((x1 - x0 + 1) / cell) + 3;
+  const gh = Math.ceil((y1 - y0 + 1) / cell) + 3;
+  const gLen = gw * gh;
   const ne = opts.existing ? (opts.nExisting ?? (opts.existing.length >> 1)) : 0;
   const maxNodes = ne + opts.maxDots;
-  const head = new Int32Array(gw * gh).fill(-1);
-  const next = new Int32Array(maxNodes).fill(-1);
-  const gxNode = new Float32Array(maxNodes);
-  const gyNode = new Float32Array(maxNodes);
+  if (eGridHead.length < gLen) eGridHead = new Int32Array(gLen);
+  const head = eGridHead.subarray(0, gLen);
+  head.fill(-1);
+  if (eGridNext.length < maxNodes) {
+    eGridNext = new Int32Array(maxNodes);
+    eGridX = new Float32Array(maxNodes);
+    eGridY = new Float32Array(maxNodes);
+  }
+  const next = eGridNext.subarray(0, maxNodes);
+  const gxNode = eGridX.subarray(0, maxNodes);
+  const gyNode = eGridY.subarray(0, maxNodes);
   let nodeCount = 0;
 
   const put = (x: number, y: number) => {
     if (nodeCount >= maxNodes) return;
-    const gx = Math.min(gw - 1, Math.max(0, Math.floor(x / cell)));
-    const gy = Math.min(gh - 1, Math.max(0, Math.floor(y / cell)));
-    const key = gy * gw + gx;
+    const gxi = Math.floor((x - gOx) / cell);
+    const gyi = Math.floor((y - gOy) / cell);
+    if (gxi < 0 || gxi >= gw || gyi < 0 || gyi >= gh) return;
+    const key = gyi * gw + gxi;
     const id = nodeCount++;
     gxNode[id] = x;
     gyNode[id] = y;
@@ -575,8 +591,8 @@ export function detectEdgesInCircle(
   };
 
   const isFree = (x: number, y: number) => {
-    const gx = Math.floor(x / cell);
-    const gy = Math.floor(y / cell);
+    const gx = Math.floor((x - gOx) / cell);
+    const gy = Math.floor((y - gOy) / cell);
     const y0g = Math.max(0, gy - 1);
     const y1g = Math.min(gh - 1, gy + 1);
     const x0g = Math.max(0, gx - 1);
@@ -603,7 +619,8 @@ export function detectEdgesInCircle(
   const pickedNormals: number[] = [];
   const pickedMags: number[] = [];
   const pickedBoost: number[] = [];
-  const cursors = new Int32Array(8);
+  const cursors = eCursors;
+  cursors.fill(0);
 
   let progressed = true;
   while (pickedMags.length < opts.maxDots && progressed) {
@@ -1479,7 +1496,7 @@ export class EdgeTracker {
     return { ncc: Math.max(nccInit, nccRecent * 0.94, nccBlur * 0.97), ...t };
   }
 
-  step(f: TrackerFrame): StepOut {
+  step(f: TrackerFrame, opts?: { skipTemplateRescue?: boolean }): StepOut {
     this.frameNo++;
     this.rgba = f.rgba;
     const cx = quadCx(this.roi);
@@ -1515,7 +1532,7 @@ export class EdgeTracker {
       : null;
 
     // If LK missed OR landed on a suspiciously low-correlation edge smear, run blur-aware coarse template rescue
-    const needsRescue = !m.ok || (patchEval !== null && (patchEval.ncc < 0.36 || (m.geo < 0.48 && patchEval.ncc < 0.52)));
+    const needsRescue = !opts?.skipTemplateRescue && (!m.ok || (patchEval !== null && (patchEval.ncc < 0.36 || (m.geo < 0.48 && patchEval.ncc < 0.52))));
     if (needsRescue && this.tplInit && !gone) {
       const tpl = this.tplRecent ?? this.tplInit;
       const t = this.extractCropPatch(currCrop, this.motion);

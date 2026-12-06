@@ -116,7 +116,7 @@ function Recorder() {
   );
 }
 
-export function VoicePanel() {
+export function VoicePanel({ embedded }: { embedded?: boolean } = {}) {
   const job = useStore((s) => s.jobs.find((j) => j.id === 'tts'));
   const [text, setText] = useState('Welcome back! In this video I’ll show you three quick edits that make any clip feel faster.');
   const [voice, setVoice] = useState('af_heart');
@@ -136,7 +136,7 @@ export function VoicePanel() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PanelHeader title="Voice" sub="Record yourself, or have a local voice read your script." />
+      {!embedded && <PanelHeader title="Voice" sub="Record yourself, or have a local voice read your script." />}
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain pb-4">
         <Recorder />
         <Section title="Text to speech">

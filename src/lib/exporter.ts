@@ -11,12 +11,14 @@ import {
   Input,
   Mp4OutputFormat,
   Output,
+  VideoSampleSink,
   WebMOutputFormat,
   type VideoCodec,
+  type VideoSample,
   type WrappedCanvas,
 } from 'mediabunny';
 import type { Clip, Project } from '../types';
-import { collectLayers } from './anim';
+import { collectLayers, type Layer } from './anim';
 import { ensureDenoised, renderMix } from './audio';
 import { Compositor } from './compositor';
 import { runtime } from './runtime';
@@ -34,6 +36,7 @@ export interface ExportOptions {
   format: 'mp4' | 'webm';
   onProgress?: (p: { stage: string; progress: number; frame: number; frames: number }) => void;
   onCanvas?: (c: HTMLCanvasElement) => void;
+  onPreview?: (c: HTMLCanvasElement) => void;
   signal?: AbortSignal;
 }
 
@@ -67,60 +70,163 @@ interface FrameProvider {
   dispose(): void;
 }
 
-const inputs = new Map<string, Input>();
 let aacRegistered = false;
 
-async function bunnyProvider(clip: Clip, startSrc: number): Promise<FrameProvider> {
+async function bunnyProvider(clip: Clip, startSrc: number, targetW: number, targetH: number): Promise<FrameProvider> {
   const rt = runtime.get(clip.assetId!);
   if (!rt) throw new Error('missing media');
-  let input = inputs.get(clip.assetId!);
-  if (!input) {
-    input = new Input({ formats: ALL_FORMATS, source: new BlobSource(rt.file) });
-    inputs.set(clip.assetId!, input);
-  }
-  const track = await input.getPrimaryVideoTrack();
-  if (!track || !(await track.canDecode())) throw new Error('cannot decode with WebCodecs');
-  const first = await track.getFirstTimestamp();
-  const sink = new CanvasSink(track, { poolSize: 3 });
-  if (clip.reversed) {
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(rt.file) });
+  let owned = true;
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    if (!track || !(await track.canDecode())) throw new Error('cannot decode with WebCodecs');
+    const [first, rot, flip, dispW, dispH] = await Promise.all([
+      track.getFirstTimestamp(),
+      track.getRotation(),
+      track.getFlip(),
+      Promise.resolve(track.displayWidth || targetW),
+      Promise.resolve(track.displayHeight || targetH),
+    ]);
+
+    if (clip.reversed) {
+      const capScale = Math.min(1, Math.max(targetW, targetH) / Math.max(1, dispW, dispH));
+      const sinkW = Math.max(2, Math.round((dispW * capScale) / 2) * 2);
+      const sink = new CanvasSink(track, { width: sinkW, poolSize: 3 });
+      owned = false;
+      return {
+        async get(srcTime) {
+          const res: WrappedCanvas | null = await sink.getCanvas(Math.max(first, srcTime + first));
+          return res?.canvas ?? null;
+        },
+        dispose() {
+          input.dispose();
+        },
+      };
+    }
+
+    const sink = new VideoSampleSink(track);
+    const it = sink.samples(Math.max(first, first + startSrc - 0.002));
+    let curSample: VideoSample | null = null;
+    let curVf: VideoFrame | null = null;
+    let curTex: TexImageSource | null = null;
+    let nextSample: VideoSample | null = null;
+    let nextPromise: Promise<VideoSample | null> | null = null;
+    let done = false;
+    let scratchCanvas: HTMLCanvasElement | null = null;
+    let scratchCtx: CanvasRenderingContext2D | null = null;
+
+    const releaseCur = () => {
+      if (curVf) {
+        try {
+          curVf.close();
+        } catch {
+          /* already closed */
+        }
+        curVf = null;
+      }
+      if (curSample) {
+        try {
+          curSample.close();
+        } catch {
+          /* already closed */
+        }
+        curSample = null;
+      }
+    };
+
+    const pull = async (): Promise<VideoSample | null> => {
+      if (done) return null;
+      const r = await it.next();
+      if (r.done) {
+        done = true;
+        return null;
+      }
+      return r.value;
+    };
+
+    const startPrefetch = () => {
+      if (!done && !nextSample && !nextPromise) {
+        nextPromise = pull();
+      }
+    };
+
+    const toTex = (s: VideoSample): TexImageSource => {
+      // Zero-copy GPU path: raw VideoFrame directly into WebGL texImage2D when upright and unsegmented
+      if (rot === 0 && !flip && s.rotation === 0 && !s.flip && !clip.removeBg && typeof VideoFrame !== 'undefined') {
+        const vf = s.toVideoFrame();
+        curVf = vf;
+        curSample = s;
+        return vf;
+      }
+      // Orientation/segmentation fallback onto one reusable target-sized canvas (never full 4K allocation)
+      const scale = Math.min(1, Math.max(targetW, targetH) / Math.max(1, s.displayWidth, s.displayHeight));
+      const cw = Math.max(2, Math.round((s.displayWidth * scale) / 2) * 2);
+      const ch = Math.max(2, Math.round((s.displayHeight * scale) / 2) * 2);
+      if (!scratchCanvas || scratchCanvas.width !== cw || scratchCanvas.height !== ch) {
+        scratchCanvas = document.createElement('canvas');
+        scratchCanvas.width = cw;
+        scratchCanvas.height = ch;
+        scratchCtx = scratchCanvas.getContext('2d', { alpha: !!s.hasAlpha })!;
+      }
+      s.drawWithFit(scratchCtx!, { fit: 'fill' });
+      s.close();
+      curSample = null;
+      return scratchCanvas;
+    };
+
+    nextSample = await pull();
+    if (nextSample) startPrefetch();
+    owned = false;
+
     return {
       async get(srcTime) {
-        const res = await sink.getCanvas(Math.max(first, srcTime + first));
-        return res?.canvas ?? null;
+        const target = srcTime + first + 1e-4;
+        if (!nextSample && nextPromise) {
+          nextSample = await nextPromise;
+          nextPromise = null;
+        }
+        while (nextSample && nextSample.timestamp <= target) {
+          releaseCur();
+          curTex = toTex(nextSample);
+          nextSample = null;
+          if (nextPromise) {
+            nextSample = await nextPromise;
+            nextPromise = null;
+          } else {
+            nextSample = await pull();
+          }
+        }
+        if (!curTex && nextSample) {
+          releaseCur();
+          curTex = toTex(nextSample);
+          nextSample = null;
+        }
+        startPrefetch();
+        return curTex;
       },
       dispose() {
-        /* nothing to cancel */
+        done = true;
+        releaseCur();
+        if (nextSample) {
+          try {
+            nextSample.close();
+          } catch {
+            /* ignore */
+          }
+          nextSample = null;
+        }
+        void nextPromise?.then((s) => s?.close()).catch(() => undefined);
+        nextPromise = null;
+        scratchCanvas = null;
+        scratchCtx = null;
+        curTex = null;
+        void it.return().catch(() => undefined);
+        input.dispose();
       },
     };
+  } finally {
+    if (owned) input.dispose();
   }
-  const it = sink.canvases(Math.max(first, first + startSrc - 0.001));
-  let cur: WrappedCanvas | null = null;
-  let next: WrappedCanvas | null = null;
-  let done = false;
-  const pull = async () => {
-    if (done) return null;
-    const r = await it.next();
-    if (r.done) {
-      done = true;
-      return null;
-    }
-    return r.value;
-  };
-  next = await pull();
-  return {
-    async get(srcTime) {
-      const target = srcTime + first + 1e-4;
-      while (next && next.timestamp <= target) {
-        cur = next;
-        next = await pull();
-      }
-      return (cur ?? next)?.canvas ?? null;
-    },
-    dispose() {
-      done = true;
-      void it.return();
-    },
-  };
 }
 
 async function elementProvider(clip: Clip): Promise<FrameProvider> {
@@ -144,6 +250,41 @@ async function elementProvider(clip: Clip): Promise<FrameProvider> {
     dispose() {
       el.removeAttribute('src');
       el.load();
+    },
+  };
+}
+
+/** Wraps primary WebCodecs decoder so any init or mid-stream decode error falls back seamlessly to `<video>`. */
+async function createResilientProvider(clip: Clip, startSrc: number, targetW: number, targetH: number): Promise<FrameProvider> {
+  let active: FrameProvider;
+  let usingFallback = false;
+  try {
+    active = await bunnyProvider(clip, startSrc, targetW, targetH);
+  } catch {
+    usingFallback = true;
+    active = await elementProvider(clip);
+  }
+  return {
+    async get(srcTime) {
+      try {
+        return await active.get(srcTime);
+      } catch (err) {
+        if (!usingFallback) {
+          console.warn('Primary export decoder failed mid-stream, switching to video fallback', err);
+          usingFallback = true;
+          active.dispose();
+          try {
+            active = await elementProvider(clip);
+            return await active.get(srcTime);
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      }
+    },
+    dispose() {
+      active.dispose();
     },
   };
 }
@@ -222,7 +363,7 @@ export async function exportVideo(project: Project, opts: ExportOptions): Promis
   opts.onCanvas?.(canvas);
 
   const output = new Output({ format, target: new BufferTarget() });
-  const videoSource = new CanvasSource(canvas, { codec: vcodec, bitrate, keyFrameInterval: 2, latencyMode: 'quality' });
+  const videoSource = new CanvasSource(canvas, { codec: vcodec, bitrate, keyFrameInterval: 2, latencyMode: 'realtime' });
   output.addVideoTrack(videoSource, { frameRate: fps });
   let audioSource: AudioBufferSource | null = null;
   if (mix && acodec) {
@@ -231,15 +372,42 @@ export async function exportVideo(project: Project, opts: ExportOptions): Promis
   }
 
   const providers = new Map<string, FrameProvider>();
-  const frameCache = new Map<string, TexImageSource | null>();
   const lastEnd = new Map<string, number>();
   for (const c of project.clips) lastEnd.set(c.id, c.start + c.duration + 3);
+  const assetById = new Map(project.assets.map((a) => [a.id, a]));
   let cancelled = false;
+
+  const prepareFrames = async (layers: Layer[]): Promise<Map<string, TexImageSource | null>> => {
+    const cache = new Map<string, TexImageSource | null>();
+    const jobs: Promise<void>[] = [];
+    for (const l of layers) {
+      if (l.clip.type !== 'video') continue;
+      jobs.push(
+        (async () => {
+          let p = providers.get(l.clip.id);
+          if (!p) {
+            p = await createResilientProvider(l.clip, Math.max(0, l.srcTime), width, height);
+            providers.set(l.clip.id, p);
+          }
+          const asset = l.clip.assetId ? assetById.get(l.clip.assetId) : undefined;
+          const srcT = Math.max(0, Math.min(l.srcTime, (asset?.duration ?? 1e9) - 0.5 / fps));
+          cache.set(l.clip.id, await p.get(srcT));
+        })(),
+      );
+    }
+    if (jobs.length) await Promise.all(jobs);
+    return cache;
+  };
 
   try {
     await output.start();
     const chunk = Math.max(1, Math.round(fps / 2));
     let audioPos = 0;
+    let lastPreviewAt = 0;
+
+    let nextLayers = collectLayers(project, 0);
+    let nextCachePromise: Promise<Map<string, TexImageSource | null>> = prepareFrames(nextLayers);
+
     for (let f = 0; f < frames; f++) {
       if (aborted()) {
         cancelled = true;
@@ -254,23 +422,9 @@ export async function exportVideo(project: Project, opts: ExportOptions): Promis
         }
       }
       const t = f / fps;
-      const layers = collectLayers(project, t);
-      frameCache.clear();
-      for (const l of layers) {
-        if (l.clip.type !== 'video') continue;
-        let p = providers.get(l.clip.id);
-        if (!p) {
-          try {
-            p = await bunnyProvider(l.clip, Math.max(0, l.srcTime));
-          } catch {
-            p = await elementProvider(l.clip);
-          }
-          providers.set(l.clip.id, p);
-        }
-        const asset = project.assets.find((a) => a.id === l.clip.assetId);
-        const srcT = Math.max(0, Math.min(l.srcTime, (asset?.duration ?? 1e9) - 0.5 / fps));
-        frameCache.set(l.clip.id, await p.get(srcT));
-      }
+      const layers = nextLayers;
+      const frameCache = await nextCachePromise;
+
       const items = buildDrawItems(project, layers, {
         video: (c) => frameCache.get(c.id) ?? null,
         stamp: (_c, l) => l.srcTime,
@@ -278,7 +432,25 @@ export async function exportVideo(project: Project, opts: ExportOptions): Promis
         pixelScale: width / project.width,
       });
       comp.render(items, project.width, project.height, project.background, t, { mode: project.bgMode, color2: project.bgColor2, angle: project.bgAngle });
-      await videoSource.add(t, 1 / fps);
+
+      if (opts.onPreview) {
+        const now = performance.now();
+        if (now - lastPreviewAt >= 150 || f === 0) {
+          lastPreviewAt = now;
+          opts.onPreview(canvas);
+        }
+      }
+
+      // Overlap encoding of frame `f` with decoding of frame `f + 1` (comp.render already uploaded frame `f` textures)
+      const encodePromise = videoSource.add(t, 1 / fps);
+      if (f + 1 < frames && !aborted()) {
+        nextLayers = collectLayers(project, (f + 1) / fps);
+        nextCachePromise = prepareFrames(nextLayers);
+      } else {
+        nextCachePromise = Promise.resolve(new Map());
+      }
+      await encodePromise;
+
       if (f % 30 === 0) {
         for (const [id, p] of providers) {
           if (t > (lastEnd.get(id) ?? 0)) {
@@ -301,8 +473,6 @@ export async function exportVideo(project: Project, opts: ExportOptions): Promis
     throw e;
   } finally {
     for (const p of providers.values()) p.dispose();
-    for (const i of inputs.values()) i.dispose();
-    inputs.clear();
     comp.dispose();
   }
 

@@ -238,6 +238,14 @@ export class NanoTracker {
   private lumaGridCurr = new Float32Array(0);
   private lumaW = 0;
   private lumaH = 0;
+  private lumaPrevRgba: Uint8ClampedArray | null = null;
+  private lumaCurrRgba: Uint8ClampedArray | null = null;
+  private lumaRgbaW = 0;
+  private lumaRgbaH = 0;
+  private lumaGridFrame = -1;
+  private patchXi = new Int32Array(PATCH_N);
+  private patchFx = new Float32Array(PATCH_N);
+  private refineGrid = new Float64Array(9);
 
   // 2-frame verification candidate for far/ambiguous re-acquisition
   private reacqCand: { x: number; y: number; w: number; h: number; score: number; viewIdx: number; age: number } | null = null;
@@ -295,7 +303,6 @@ export class NanoTracker {
         const omfy = 1 - fy;
         const yIn = yi >= 0 && yi + 1 < h;
         const row0 = yi * w;
-        const row1 = row0 + w;
         const outRow = j * out;
 
         if (yIn) {
@@ -325,12 +332,13 @@ export class NanoTracker {
             data[plane2 + o] = r;
           }
           // Fast interior loop: factorized horizontal/vertical lerp (3 muls/ch instead of 7) with zero bounds checks
+          const rowByteStride = w << 2;
           for (let i = iSafe0; i < iSafe1; i++) {
             const xi = xiArr[i];
             const fx = fxArr[i];
             const p00 = (row0 + xi) << 2;
             const p01 = p00 + 4;
-            const p10 = (row1 + xi) << 2;
+            const p10 = p00 + rowByteStride;
             const p11 = p10 + 4;
             const o = outRow + i;
             const b0 = rgba[p00 + 2] + (rgba[p01 + 2] - rgba[p00 + 2]) * fx;
@@ -527,7 +535,6 @@ export class NanoTracker {
 
   /** Sync internal state when an external tracker (EdgeTracker) owns the current frame. */
   syncExternal(f: TrackerFrame, x: number, y: number, w: number, h: number, vx: number, vy: number, cam?: ShakeEstimate) {
-    void cam;
     this.frameNo++;
     this.rawPx = this.px = this.lastGoodX = x;
     this.rawPy = this.py = this.lastGoodY = y;
@@ -551,11 +558,11 @@ export class NanoTracker {
     this.kalman.reset(x, y);
     this.kalman.observeVelocity(vx, vy, 1);
     if (f.rgba) {
-      this.mean(f);
+      if (this.frameNo % 8 === 1) this.mean(f);
       this.samplePatch(f, x, y, this.rawTw, this.rawTh, this.patchPrev);
       this.hasPatchPrev = true;
-      this.updateLumaGrid(f);
-      this.pixels.prime(f, x, y, this.rawTw, this.rawTh);
+      this.trackLumaSource(f);
+      this.pixels.syncFast(f, x, y, this.rawTw, this.rawTh, cam?.dx ?? 0, cam?.dy ?? 0, (cam?.conf ?? 0) > 0.2);
       this.anchor.keepPrev(f);
     }
   }
@@ -585,22 +592,34 @@ export class NanoTracker {
     const stepY = spanY / (PATCH_N - 1);
     const x0 = cx - spanX * 0.5;
     const y0 = cy - spanY * 0.5;
+    const maxX = w - 1.001;
+    const maxY = h - 1.001;
+    const xiArr = this.patchXi;
+    const fxArr = this.patchFx;
+    for (let px = 0; px < PATCH_N; px++) {
+      let sx = x0 + px * stepX;
+      if (sx < 0) sx = 0;
+      else if (sx > maxX) sx = maxX;
+      const xi = sx | 0;
+      xiArr[px] = xi;
+      fxArr[px] = sx - xi;
+    }
+    const rowStride = w << 2;
     let idx = 0;
     for (let py = 0; py < PATCH_N; py++) {
-      const sy = Math.max(0, Math.min(h - 1.001, y0 + py * stepY));
+      let sy = y0 + py * stepY;
+      if (sy < 0) sy = 0;
+      else if (sy > maxY) sy = maxY;
       const yi = sy | 0;
       const fy = sy - yi;
       const omfy = 1 - fy;
       const row0 = yi * w;
-      const row1 = row0 + w;
       for (let px = 0; px < PATCH_N; px++) {
-        const sx = Math.max(0, Math.min(w - 1.001, x0 + px * stepX));
-        const xi = sx | 0;
-        const fx = sx - xi;
+        const fx = fxArr[px];
         const omfx = 1 - fx;
-        const p00 = (row0 + xi) << 2;
+        const p00 = (row0 + xiArr[px]) << 2;
         const p01 = p00 + 4;
-        const p10 = (row1 + xi) << 2;
+        const p10 = p00 + rowStride;
         const p11 = p10 + 4;
         const g00 = 0.299 * rgba[p00] + 0.587 * rgba[p00 + 1] + 0.114 * rgba[p00 + 2];
         const g01 = 0.299 * rgba[p01] + 0.587 * rgba[p01 + 1] + 0.114 * rgba[p01 + 2];
@@ -679,8 +698,34 @@ export class NanoTracker {
     }
   }
 
-  /** Fast global downsample of luma for coarse motion difference & global appearance scan. */
+  private trackLumaSource(f: TrackerFrame) {
+    if (!f.rgba) return;
+    if (this.lumaRgbaW !== f.w || this.lumaRgbaH !== f.h) {
+      this.lumaPrevRgba = f.rgba;
+      this.lumaCurrRgba = f.rgba;
+      this.lumaRgbaW = f.w;
+      this.lumaRgbaH = f.h;
+    } else {
+      this.lumaPrevRgba = this.lumaCurrRgba ?? f.rgba;
+      this.lumaCurrRgba = f.rgba;
+    }
+  }
+
+  private fillLumaGrid(rgba: Uint8ClampedArray, fw: number, fh: number, out: Float32Array, lw: number, lh: number) {
+    for (let y = 0; y < lh; y++) {
+      const sy = Math.min(fh - 1, Math.floor(((y + 0.5) * fh) / lh));
+      const row = sy * fw;
+      for (let x = 0; x < lw; x++) {
+        const sx = Math.min(fw - 1, Math.floor(((x + 0.5) * fw) / lw));
+        const p = (row + sx) << 2;
+        out[y * lw + x] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) * 0.00390625;
+      }
+    }
+  }
+
+  /** Lazy global downsample of luma for coarse motion difference & global appearance scan (computed only when needed). */
   private updateLumaGrid(f: TrackerFrame) {
+    if (this.lumaGridFrame === this.frameNo) return;
     const step = Math.max(4, Math.round(Math.max(f.w, f.h) / 96));
     const lw = Math.max(12, Math.floor(f.w / step));
     const lh = Math.max(12, Math.floor(f.h / step));
@@ -688,22 +733,17 @@ export class NanoTracker {
     if (this.lumaGridCurr.length !== len) {
       this.lumaGridCurr = new Float32Array(len);
       this.lumaGridPrev = new Float32Array(len);
-    } else {
-      this.lumaGridPrev.set(this.lumaGridCurr);
     }
     this.lumaW = lw;
     this.lumaH = lh;
-    const rgba = f.rgba!;
-    const fw = f.w;
-    for (let y = 0; y < lh; y++) {
-      const sy = Math.min(f.h - 1, Math.floor(((y + 0.5) * f.h) / lh));
-      const row = sy * fw;
-      for (let x = 0; x < lw; x++) {
-        const sx = Math.min(fw - 1, Math.floor(((x + 0.5) * fw) / lw));
-        const p = (row + sx) << 2;
-        this.lumaGridCurr[y * lw + x] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) * 0.00390625;
-      }
+    if (this.lumaGridFrame === this.frameNo - 1) {
+      this.lumaGridPrev.set(this.lumaGridCurr);
+    } else {
+      const prevSrc = this.lumaPrevRgba ?? f.rgba!;
+      this.fillLumaGrid(prevSrc, f.w, f.h, this.lumaGridPrev, lw, lh);
     }
+    this.fillLumaGrid(f.rgba!, f.w, f.h, this.lumaGridCurr, lw, lh);
+    this.lumaGridFrame = this.frameNo;
   }
 
   async init(f: TrackerFrame, quad: ArrayLike<number>): Promise<string | null> {
@@ -777,6 +817,7 @@ export class NanoTracker {
     this.samplePatch(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.patchPrev);
     this.hasPatchPrev = true;
     this.patchAnchor.set(this.patchPrev);
+    this.trackLumaSource(f);
     this.updateLumaGrid(f);
     this.lumaGridPrev.set(this.lumaGridCurr);
     this.pixels.prime(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh);
@@ -1090,6 +1131,7 @@ export class NanoTracker {
 
   /** Fast (< 0.4ms) global full-frame color+luma+motion appearance scan picking top re-entry candidate. */
   private findGlobalAppearanceProposal(f: TrackerFrame): { x: number; y: number; sim: number } | null {
+    this.updateLumaGrid(f);
     const bw = Math.max(8, this.rawTw);
     const bh = Math.max(8, this.rawTh);
     const stepX = Math.max(10, Math.round(bw * 0.48));
@@ -1158,7 +1200,7 @@ export class NanoTracker {
     // 2. CNN-Bounded Local 3×3 ZNCC Sub-Pixel Lock (clamped ±1.6px around CNN so zero multi-frame creep!)
     const bx = Math.round(cnnX);
     const by = Math.round(cnnY);
-    const grid = new Float64Array(9);
+    const grid = this.refineGrid;
     let bestZ = -1;
     let bestDx = 0;
     let bestDy = 0;
@@ -1289,6 +1331,10 @@ export class NanoTracker {
     return this.searching > 0;
   }
 
+  get currentBlur(): number {
+    return this.blur;
+  }
+
   private result(state: 0 | 1, conf: number, lost: boolean): StepOut {
     const w = this.followSize ? this.tw : this.w0, h = this.followSize ? this.th : this.h0;
     const x = this.px, y = this.py;
@@ -1300,7 +1346,7 @@ export class NanoTracker {
     if (!f.rgba || !this.gallery.length) return this.result(1, 0, true);
     this.frameNo++;
     if (this.frameNo === 1 || this.frameNo % 6 === 0) this.mean(f);
-    this.updateLumaGrid(f);
+    this.trackLumaSource(f);
     this.blur = this.blurAt(f);
     this.pixels.update(f, Math.max(this.rawTw, this.rawTh));
 

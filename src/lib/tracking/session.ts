@@ -30,7 +30,21 @@ const MESSAGES: Record<string, string> = {
 
 let cancel = false;
 
-const uiYield = () => new Promise<void>((r) => setTimeout(r, 0));
+const yieldCh = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
+const yieldQueue: (() => void)[] = [];
+if (yieldCh) {
+  yieldCh.port1.onmessage = () => {
+    const fn = yieldQueue.shift();
+    fn?.();
+  };
+}
+const uiYield = () =>
+  yieldCh
+    ? new Promise<void>((r) => {
+        yieldQueue.push(r);
+        yieldCh.port2.postMessage(null);
+      })
+    : new Promise<void>((r) => setTimeout(r, 0));
 
 /** Source time (seconds into the media file) under the playhead for a clip. */
 export function sourceTimeOf(clip: Clip, t: number): number {
@@ -135,6 +149,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
 
   let activeSettings = settings;
   try {
+    let warmStrongPromise: Promise<void> | null = null;
     if (semantic) {
       ui.patch({ status: 'Loading the landmark model…' });
       await ensureLandmarker(semantic);
@@ -146,6 +161,9 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
         console.warn('object tracker load failed, falling back to flow', e);
         activeSettings = effectiveSettings({ ...activeSettings, tracker: 'flow', flowMode: 'advanced' });
       }
+    } else if (activeSettings.edgeTrack && activeSettings.strongTracker) {
+      // Overlap ONNX WASM/NanoTrack warmup with mask prep + clip decode open
+      warmStrongPromise = warmObjectTracker().catch(() => undefined);
     }
     if (useMask) {
       ui.patch({ status: 'Preparing the tracking mask…' });
@@ -157,6 +175,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
     }
     ui.patch({ status: 'Opening the clip…' });
     source = await openFrameSource(asset, srcStart, settings.resolution);
+    if (warmStrongPromise) await warmStrongPromise;
     const t0 = await source.next();
     if (t0 === null) throw new Error('No frames could be read from this clip');
     source.syncCanvas?.();
@@ -221,7 +240,6 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
       if (tracker) {
         let pendingNext: Promise<number | null> = source.next();
         lastUi = began;
-        let lastSeek = began;
         while (!cancel) {
           const t = await pendingNext;
           if (t === null || t > limit + 1e-4) break;
@@ -271,15 +289,10 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
               speed: fps.fps,
               status: r.state ? 'Searching' : 'Analyzing',
             }));
-            if (preNow - lastSeek >= 1000) {
-              lastSeek = preNow;
-              engine.seek(projectTimeOf(clip, t));
-            } else {
-              engine.invalidate();
-            }
+            engine.invalidate();
             await uiYield();
             lastUi = performance.now();
-          } else if (n % 3 === 0) {
+          } else if (n % 4 === 0) {
             await uiYield();
           }
         }
@@ -287,7 +300,6 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
         // Pipelined decode + worker tracking + overlapped HUD update
         let pendingNext: Promise<number | null> = source.next();
         lastUi = began;
-        let lastSeek = began;
         while (!cancel) {
           const t = await pendingNext;
           if (t === null || t > limit + 1e-4) break;
@@ -309,12 +321,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
               speed: fps.fps,
               status: lastState ? 'Searching' : settings.edgeTrack ? 'Edge tracking' : 'Analyzing',
             }));
-            if (preNow - lastSeek >= 1000) {
-              lastSeek = preNow;
-              engine.seek(projectTimeOf(clip, t));
-            } else {
-              engine.invalidate();
-            }
+            engine.invalidate();
             await uiYield();
             lastUi = performance.now();
           }
@@ -367,7 +374,6 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
           ui.patch({ phase: 'analyzing', status: 'Normal tracking', live, tick: 1 });
           const began = performance.now();
           let lastUi = began;
-          let lastSeek = began;
           let n = 0;
           let pendingNext: Promise<number | null> = fbSource.next();
           while (!cancel) {
@@ -395,12 +401,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                 speed: fps.fps,
                 status: lastState ? 'Searching' : 'Normal tracking',
               }));
-              if (preNow - lastSeek >= 1000) {
-                lastSeek = preNow;
-                engine.seek(projectTimeOf(clip, t));
-              } else {
-                engine.invalidate();
-              }
+              engine.invalidate();
               await uiYield();
               lastUi = performance.now();
             }
@@ -613,7 +614,6 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
               if (!fb.error) {
                 const began = performance.now();
                 let lastUi = began;
-                let lastSeek = began;
                 let nTail = 0;
                 let pendingNext: Promise<number | null> = tailSource.next();
                 while (!cancel) {
@@ -645,12 +645,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                       speed: fps.fps,
                       status: lastState ? 'Searching' : 'Normal tracking missed parts',
                     }));
-                    if (preNow - lastSeek >= 1000) {
-                      lastSeek = preNow;
-                      engine.seek(projectTimeOf(clip, t));
-                    } else {
-                      engine.invalidate();
-                    }
+                    engine.invalidate();
                     await uiYield();
                     lastUi = performance.now();
                   }

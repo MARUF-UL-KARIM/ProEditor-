@@ -1,3 +1,4 @@
+import { ALL_FORMATS, AudioBufferSink, BlobSource, Input } from 'mediabunny';
 import type { Clip, Project, VoiceEffect } from '../types';
 import { evalSpeedRamp, integrateSpeedRamp } from './defaults';
 import { PEAKS_PER_SEC, runtime } from './runtime';
@@ -13,14 +14,195 @@ export function getAudioCtx(): AudioContext {
   return ctx;
 }
 
-export async function decodeAudio(blob: Blob): Promise<AudioBuffer | null> {
+async function decodeAudioWithMediabunny(blob: Blob): Promise<AudioBuffer | null> {
+  let input: Input | null = null;
   try {
-    const ab = await blob.arrayBuffer();
-    const off = new OfflineAudioContext(2, 1, 48000);
-    return await off.decodeAudioData(ab);
+    input = new Input({ formats: ALL_FORMATS, source: new BlobSource(blob) });
+    const track = await input.getPrimaryAudioTrack();
+    if (!track || !(await track.canDecode())) return null;
+    const sink = new AudioBufferSink(track);
+    const chunks: { buffer: AudioBuffer; timestamp: number }[] = [];
+    let sampleRate = 48000;
+    let channels = 1;
+    let baseTs: number | null = null;
+    let totalFrames = 0;
+    const MAX_FRAMES = 48000 * 60 * 90; // Cap stitched buffer at 90 mins to prevent OOM
+
+    for await (const { buffer, timestamp } of sink.buffers()) {
+      if (!buffer || buffer.length === 0) continue;
+      if (baseTs === null) {
+        baseTs = timestamp;
+        sampleRate = buffer.sampleRate || 48000;
+      }
+      channels = Math.max(channels, buffer.numberOfChannels);
+      const offset = Math.max(0, Math.round((timestamp - baseTs) * sampleRate));
+      const end = offset + buffer.length;
+      if (end > MAX_FRAMES) break;
+      if (end > totalFrames) totalFrames = end;
+      chunks.push({ buffer, timestamp });
+    }
+
+    if (!chunks.length || totalFrames <= 0 || baseTs === null) return null;
+    const out = new AudioBuffer({ length: totalFrames, numberOfChannels: Math.min(2, channels), sampleRate });
+    const outChannels = out.numberOfChannels;
+    for (const chunk of chunks) {
+      const offset = Math.max(0, Math.round((chunk.timestamp - baseTs) * sampleRate));
+      const src = chunk.buffer;
+      const copyLen = Math.min(src.length, totalFrames - offset);
+      if (copyLen <= 0) continue;
+      for (let ch = 0; ch < outChannels; ch++) {
+        const srcCh = Math.min(ch, src.numberOfChannels - 1);
+        const srcData = src.getChannelData(srcCh);
+        const dstData = out.getChannelData(ch);
+        if (copyLen === src.length) dstData.set(srcData, offset);
+        else dstData.set(srcData.subarray(0, copyLen), offset);
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  } finally {
+    input?.dispose();
+  }
+}
+
+function isValidMpegHeader(bytes: Uint8Array, i: number): boolean {
+  if (i + 3 >= bytes.length) return false;
+  if (bytes[i] !== 0xff || (bytes[i + 1] & 0xe0) !== 0xe0) return false;
+  const ver = (bytes[i + 1] >> 3) & 3;
+  const layer = (bytes[i + 1] >> 1) & 3;
+  const bitrateIdx = (bytes[i + 2] >> 4) & 0x0f;
+  const srIdx = (bytes[i + 2] >> 2) & 0x03;
+  return ver !== 1 && layer !== 0 && bitrateIdx !== 0 && bitrateIdx !== 0x0f && srIdx !== 3;
+}
+
+export function findMpegAudioOffset(bytes: Uint8Array): number {
+  let start = 0;
+  // Skip ID3v2 header if present (including unsynced/broken lengths bounded cleanly)
+  if (bytes.length >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    const id3Size =
+      ((bytes[6] & 0x7f) << 21) |
+      ((bytes[7] & 0x7f) << 14) |
+      ((bytes[8] & 0x7f) << 7) |
+      (bytes[9] & 0x7f);
+    const hasFooter = (bytes[5] & 0x10) !== 0;
+    const candidate = 10 + id3Size + (hasFooter ? 10 : 0);
+    if (candidate > 10 && candidate < bytes.length - 4) start = candidate;
+  }
+  const limit = Math.min(bytes.length - 4, start + 65536);
+  for (let i = start; i < limit; i++) {
+    if (isValidMpegHeader(bytes, i)) return i;
+  }
+  if (start > 0) {
+    const fallbackLimit = Math.min(bytes.length - 4, 65536);
+    for (let i = 0; i < fallbackLimit; i++) {
+      if (isValidMpegHeader(bytes, i)) return i;
+    }
+  }
+  return -1;
+}
+
+async function decodeMp3WithWasm(bytes: Uint8Array): Promise<AudioBuffer | null> {
+  let decoder: { ready: Promise<void>; decode: (d: Uint8Array) => { channelData: Float32Array[]; samplesDecoded: number; sampleRate: number }; free: () => void } | null = null;
+  try {
+    const { MPEGDecoder } = await import('mpg123-decoder');
+    const dec = new MPEGDecoder({ enableGapless: true });
+    decoder = dec;
+    await dec.ready;
+
+    const syncOff = findMpegAudioOffset(bytes);
+    const data = syncOff > 0 ? bytes.subarray(syncOff) : bytes;
+
+    const CHUNK = 512 * 1024;
+    const pieces: Float32Array[][] = [];
+    let totalSamples = 0;
+    let sampleRate = 44100;
+    let channels = 0;
+
+    for (let pos = 0; pos < data.length; pos += CHUNK) {
+      const slice = data.subarray(pos, Math.min(data.length, pos + CHUNK));
+      const res = dec.decode(slice);
+      if (res.samplesDecoded > 0 && res.channelData.length > 0) {
+        if (!channels) {
+          channels = res.channelData.length;
+          sampleRate = res.sampleRate || 44100;
+        }
+        pieces.push(res.channelData.map((ch) => ch.slice()));
+        totalSamples += res.samplesDecoded;
+      }
+    }
+
+    if (totalSamples <= 0 || !channels) return null;
+    const out = new AudioBuffer({ length: totalSamples, numberOfChannels: Math.min(2, channels), sampleRate });
+    const outCh = out.numberOfChannels;
+    let writeAt = 0;
+    for (const p of pieces) {
+      const n = p[0]?.length ?? 0;
+      if (!n) continue;
+      for (let ch = 0; ch < outCh; ch++) {
+        const src = p[Math.min(ch, p.length - 1)];
+        out.getChannelData(ch).set(src, writeAt);
+      }
+      writeAt += n;
+    }
+    return out;
+  } catch {
+    return null;
+  } finally {
+    try {
+      decoder?.free();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export async function decodeAudio(blob: Blob): Promise<AudioBuffer | null> {
+  let ab: ArrayBuffer | null = null;
+  try {
+    ab = await blob.arrayBuffer();
   } catch {
     return null;
   }
+
+  try {
+    const off = new OfflineAudioContext(2, 48000, 48000);
+    return await off.decodeAudioData(ab.slice(0));
+  } catch {
+    /* try interactive AudioContext */
+  }
+
+  try {
+    return await getAudioCtx().decodeAudioData(ab.slice(0));
+  } catch {
+    /* try stripped MP3 / WASM / mediabunny */
+  }
+
+  const u8 = new Uint8Array(ab);
+  const mpegOff = findMpegAudioOffset(u8);
+  const looksMp3 =
+    /mpeg|mp3/i.test(blob.type || '') ||
+    (u8.length >= 3 && u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) ||
+    mpegOff >= 0;
+
+  if (looksMp3) {
+    if (mpegOff > 0) {
+      try {
+        const stripped = ab.slice(mpegOff);
+        return await new OfflineAudioContext(2, 48000, 48000).decodeAudioData(stripped);
+      } catch {
+        /* fall through to WASM MP3 decoder */
+      }
+    }
+    const wasmBuf = await decodeMp3WithWasm(u8);
+    if (wasmBuf) return wasmBuf;
+  }
+
+  const mbBuf = await decodeAudioWithMediabunny(blob);
+  if (mbBuf) return mbBuf;
+
+  // Final attempt with mpg123 WASM in case an oddly packaged container held MPEG audio
+  return await decodeMp3WithWasm(u8);
 }
 
 export function computePeaks(buf: AudioBuffer): Float32Array {
@@ -365,14 +547,37 @@ export function ensureDenoised(assetId: string, onDone?: () => void): Promise<vo
   return rt.denoising;
 }
 
-/** Returns the ranges (source seconds) worth keeping between `from` and `to`. */
-export function detectSpeechRanges(buf: AudioBuffer, from: number, to: number, minSilence = 0.45, pad = 0.09, sensitivity = 0.07): { s: number; e: number }[] {
+export interface SilenceAnalysisOptions {
+  minSilence?: number;
+  pad?: number;
+  sensitivity?: number;
+  thresholdDb?: number;
+}
+
+export interface SilenceAnalysis {
+  keep: { s: number; e: number }[];
+  silences: { s: number; e: number; dur: number }[];
+  keptSec: number;
+  removedSec: number;
+  totalSec: number;
+}
+
+/** Analyse speech vs silent regions (source seconds) between `from` and `to`. */
+export function analyzeSilences(buf: AudioBuffer, from: number, to: number, opts: SilenceAnalysisOptions = {}): SilenceAnalysis {
+  const minSilence = clamp(opts.minSilence ?? 0.45, 0.08, 15);
+  const pad = clamp(opts.pad ?? 0.08, 0, 0.5);
+  const sensitivity = clamp(opts.sensitivity ?? 0.07, 0.005, 0.5);
   const sr = buf.sampleRate;
-  const win = Math.floor(sr * 0.01);
+  const stepSec = 0.01;
+  const win = Math.max(1, Math.floor(sr * stepSec));
   const i0 = Math.max(0, Math.floor(from * sr));
   const i1 = Math.min(buf.length, Math.floor(to * sr));
+  const totalSec = Math.max(0, (i1 - i0) / sr);
   const n = Math.floor((i1 - i0) / win);
-  if (n < 4) return [{ s: from, e: to }];
+  if (n < 4) {
+    return { keep: [{ s: from, e: to }], silences: [], keptSec: totalSec, removedSec: 0, totalSec };
+  }
+
   const rms = new Float32Array(n);
   for (let ch = 0; ch < buf.numberOfChannels; ch++) {
     const d = buf.getChannelData(ch);
@@ -380,87 +585,296 @@ export function detectSpeechRanges(buf: AudioBuffer, from: number, to: number, m
       let e = 0;
       const a = i0 + k * win;
       for (let j = a; j < a + win; j++) e += d[j] * d[j];
-      rms[k] = Math.max(rms[k], Math.sqrt(e / win));
+      const v = Math.sqrt(e / win);
+      if (v > rms[k]) rms[k] = v;
     }
   }
+
   const sorted = Float32Array.from(rms).sort();
   const loud = sorted[Math.floor(n * 0.95)];
-  if (loud < 1e-4) return [];
-  const thr = Math.max(loud * sensitivity, 0.0025);
-  const ranges: { s: number; e: number }[] = [];
+  const dbFloor = opts.thresholdDb !== undefined ? Math.pow(10, clamp(opts.thresholdDb, -70, -6) / 20) : 0.0022;
+  if (loud < 1e-4 && dbFloor > 1e-4) {
+    return {
+      keep: [],
+      silences: totalSec >= minSilence ? [{ s: from, e: to, dur: totalSec }] : [],
+      keptSec: 0,
+      removedSec: totalSec,
+      totalSec,
+    };
+  }
+  const thr = opts.thresholdDb !== undefined ? Math.max(dbFloor, loud * sensitivity * 0.45) : Math.max(loud * sensitivity, dbFloor);
+
+  const rawKeep: { s: number; e: number }[] = [];
   let runStart = -1;
   let lastLoud = -1;
-  const minWin = minSilence / 0.01;
+  const minWin = minSilence / stepSec;
   for (let k = 0; k < n; k++) {
     if (rms[k] >= thr) {
       if (runStart < 0) runStart = k;
       else if (k - lastLoud > minWin) {
-        ranges.push({ s: runStart, e: lastLoud + 1 });
+        rawKeep.push({ s: runStart, e: lastLoud + 1 });
         runStart = k;
       }
       lastLoud = k;
     }
   }
-  if (runStart >= 0) ranges.push({ s: runStart, e: lastLoud + 1 });
-  return ranges
-    .map((r) => ({ s: Math.max(from, from + r.s * 0.01 - pad), e: Math.min(to, from + r.e * 0.01 + pad) }))
-    .filter((r) => r.e - r.s > 0.08);
+  if (runStart >= 0) rawKeep.push({ s: runStart, e: lastLoud + 1 });
+
+  if (!rawKeep.length) {
+    return {
+      keep: [],
+      silences: totalSec >= minSilence ? [{ s: from, e: to, dur: totalSec }] : [],
+      keptSec: 0,
+      removedSec: totalSec,
+      totalSec,
+    };
+  }
+
+  // Keep edge segments if leading/trailing silence is shorter than minSilence
+  if (rawKeep[0].s * stepSec < minSilence) rawKeep[0].s = 0;
+  const tailSilence = (n - rawKeep[rawKeep.length - 1].e) * stepSec;
+  if (tailSilence < minSilence) rawKeep[rawKeep.length - 1].e = n;
+
+  // Apply padding & merge any newly touching intervals
+  const padded = rawKeep
+    .map((r) => ({ s: Math.max(from, from + r.s * stepSec - pad), e: Math.min(to, from + r.e * stepSec + pad) }))
+    .filter((r) => r.e - r.s > 0.06);
+
+  const keep: { s: number; e: number }[] = [];
+  for (const r of padded) {
+    const prev = keep[keep.length - 1];
+    if (prev && r.s - prev.e < Math.min(0.08, minSilence * 0.5)) prev.e = Math.max(prev.e, r.e);
+    else keep.push({ ...r });
+  }
+
+  const silences: { s: number; e: number; dur: number }[] = [];
+  let cursor = from;
+  for (const r of keep) {
+    if (r.s - cursor > 0.04) silences.push({ s: cursor, e: r.s, dur: r.s - cursor });
+    cursor = Math.max(cursor, r.e);
+  }
+  if (to - cursor > 0.04) silences.push({ s: cursor, e: to, dur: to - cursor });
+
+  const keptSec = keep.reduce((m, r) => m + (r.e - r.s), 0);
+  return {
+    keep,
+    silences,
+    keptSec,
+    removedSec: Math.max(0, totalSec - keptSec),
+    totalSec,
+  };
 }
 
-/** Detect musical beats / energy onsets (source seconds) between `from` and `to`. */
-export function detectBeats(buf: AudioBuffer, from: number, to: number): { beats: number[]; bpm: number } {
+/** Returns the ranges (source seconds) worth keeping between `from` and `to`. */
+export function detectSpeechRanges(buf: AudioBuffer, from: number, to: number, minSilence = 0.45, pad = 0.09, sensitivity = 0.07): { s: number; e: number }[] {
+  return analyzeSilences(buf, from, to, { minSilence, pad, sensitivity }).keep;
+}
+
+export interface BeatPoint {
+  t: number;
+  strength: number;
+  downbeat: boolean;
+}
+
+export interface BeatDetectionResult {
+  beats: number[];
+  points: BeatPoint[];
+  bpm: number;
+}
+
+/** Multi-band tempo-tracked musical beat & downbeat detector (source seconds) between `from` and `to`. */
+export function detectBeats(buf: AudioBuffer, from: number, to: number, sensitivity = 60): BeatDetectionResult {
   const sr = buf.sampleRate;
-  const hop = Math.max(1, Math.floor(sr * 0.02));
+  const hopSec = 0.01;
+  const hop = Math.max(1, Math.floor(sr * hopSec));
   const i0 = Math.max(0, Math.floor(from * sr));
   const i1 = Math.min(buf.length, Math.floor(to * sr));
   const n = Math.floor((i1 - i0) / hop);
-  if (n < 12) return { beats: [], bpm: 0 };
-  const energy = new Float32Array(n);
-  for (let ch = 0; ch < buf.numberOfChannels; ch++) {
-    const d = buf.getChannelData(ch);
-    for (let k = 0; k < n; k++) {
-      let e = 0;
-      const a = i0 + k * hop;
-      for (let j = a; j < a + hop; j += 2) e += d[j] * d[j];
-      energy[k] += Math.sqrt(e / Math.max(1, hop / 2));
-    }
-  }
-  const flux = new Float32Array(n);
-  for (let k = 1; k < n; k++) flux[k] = Math.max(0, energy[k] - energy[k - 1]);
-  const beats: number[] = [];
-  const win = 10;
-  let lastBeat = -1;
-  for (let k = 2; k < n - 1; k++) {
-    let mean = 0;
+  if (n < 30) return { beats: [], points: [], bpm: 0 };
+
+  const lowE = new Float32Array(n);
+  const highE = new Float32Array(n);
+  const chCount = buf.numberOfChannels;
+  const chData: Float32Array[] = [];
+  for (let c = 0; c < chCount; c++) chData.push(buf.getChannelData(c));
+
+  // Single-pole IIR split at ~180 Hz to separate kick/bass from snare/hi-hat transients
+  const alpha = 1 - Math.exp((-2 * Math.PI * 180) / sr);
+  let lp = 0;
+  let globalPeak = 0;
+  for (let k = 0; k < n; k++) {
+    let el = 0;
+    let eh = 0;
+    const base = i0 + k * hop;
+    const stride = sr > 32000 ? 2 : 1;
     let cnt = 0;
-    for (let w = Math.max(0, k - win); w <= Math.min(n - 1, k + win); w++) {
-      mean += flux[w];
+    for (let j = base; j < base + hop; j += stride) {
+      let x = 0;
+      for (let c = 0; c < chCount; c++) x += chData[c][j];
+      x /= chCount;
+      lp += alpha * (x - lp);
+      const hp = x - lp;
+      el += lp * lp;
+      eh += hp * hp;
       cnt++;
     }
-    mean /= cnt;
-    const thr = mean * 1.75 + 0.012;
-    if (flux[k] > thr && flux[k] >= flux[k - 1] && flux[k] > flux[k + 1]) {
-      const t = from + k * 0.02;
-      if (lastBeat < 0 || t - lastBeat >= 0.27) {
-        beats.push(t);
-        lastBeat = t;
+    const rl = Math.sqrt(el / Math.max(1, cnt));
+    const rh = Math.sqrt(eh / Math.max(1, cnt));
+    if (rl + rh > globalPeak) globalPeak = rl + rh;
+    lowE[k] = Math.log1p(14 * rl);
+    highE[k] = Math.log1p(14 * rh);
+  }
+  if (globalPeak < 1e-4) return { beats: [], points: [], bpm: 0 };
+
+  const flux = new Float32Array(n);
+  for (let k = 1; k < n; k++) {
+    const dl = Math.max(0, lowE[k] - lowE[k - 1]);
+    const dh = Math.max(0, highE[k] - highE[k - 1]);
+    flux[k] = 0.64 * dl + 0.36 * dh;
+  }
+
+  // Adaptive local-mean-subtracted onset detection function
+  const odf = new Float32Array(n);
+  const halfW = 14;
+  for (let k = 0; k < n; k++) {
+    let sum = 0;
+    let cnt = 0;
+    const a = Math.max(0, k - halfW);
+    const b = Math.min(n - 1, k + halfW);
+    for (let j = a; j <= b; j++) {
+      sum += flux[j];
+      cnt++;
+    }
+    odf[k] = Math.max(0, flux[k] - (sum / cnt) * 1.05);
+  }
+
+  const odfSorted = Float32Array.from(odf).sort();
+  const odfRef = Math.max(1e-4, odfSorted[Math.floor(n * 0.94)]);
+  for (let k = 0; k < n; k++) odf[k] = Math.min(3, odf[k] / odfRef);
+
+  // Estimate dominant beat period (64..185 BPM -> 32..94 frames at 100 Hz)
+  const minLag = 32;
+  const maxLag = Math.min(94, Math.floor(n / 3));
+  let bestLag = 50; // 120 BPM default
+  if (maxLag > minLag) {
+    const ac = new Float32Array(maxLag * 2 + 2);
+    const maxCheck = Math.min(n - 1, maxLag * 2);
+    for (let lag = Math.floor(minLag / 2); lag <= maxCheck; lag++) {
+      let s = 0;
+      const lim = n - lag;
+      for (let i = 0; i < lim; i++) s += odf[i] * odf[i + lag];
+      ac[lag] = s / Math.max(1, lim);
+    }
+    let bestScore = -1;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      const bpmCand = 6000 / lag;
+      // Gentle tempo prior peaking around 118 BPM to resolve half/double-time ambiguity
+      const prior = Math.exp(-0.5 * Math.pow(Math.log2(bpmCand / 118) / 0.55, 2));
+      const comb = ac[lag] + 0.48 * (ac[lag * 2] ?? 0) + 0.32 * (ac[Math.round(lag / 2)] ?? 0);
+      const score = comb * (0.7 + 0.3 * prior);
+      if (score > bestScore) {
+        bestScore = score;
+        bestLag = lag;
       }
     }
   }
-  let bpm = 0;
-  if (beats.length >= 3) {
-    const diffs: number[] = [];
-    for (let i = 1; i < beats.length; i++) {
-      const dt = beats[i] - beats[i - 1];
-      if (dt >= 0.28 && dt <= 1.5) diffs.push(dt);
+  const bpm = Math.max(60, Math.min(190, Math.round(6000 / bestLag)));
+
+  // Dynamic-programming tempo-guided beat tracking (Ellis style)
+  const dp = new Float32Array(n);
+  const back = new Int32Array(n).fill(-1);
+  const sensNorm = clamp(sensitivity, 5, 100) / 100;
+  const tightness = 3.2 - sensNorm * 1.4; // higher sensitivity lets tracker adapt faster to syncopation
+  const loStep = Math.max(18, Math.round(bestLag * 0.58));
+  const hiStep = Math.min(n - 1, Math.round(bestLag * 1.55));
+  for (let k = 0; k < n; k++) {
+    let bestPrev = -1;
+    let bestVal = odf[k];
+    const dMin = Math.min(k, hiStep);
+    for (let d = loStep; d <= dMin; d++) {
+      const p = k - d;
+      const pen = tightness * Math.pow(Math.log(d / bestLag), 2);
+      const val = odf[k] + dp[p] - pen;
+      if (val > bestVal) {
+        bestVal = val;
+        bestPrev = p;
+      }
     }
-    if (diffs.length) {
-      diffs.sort((a, b) => a - b);
-      const med = diffs[Math.floor(diffs.length / 2)];
-      bpm = Math.max(60, Math.min(190, Math.round(60 / med)));
+    dp[k] = bestVal;
+    back[k] = bestPrev;
+  }
+
+  let cur = n - 1;
+  let bestEnd = dp[cur];
+  for (let k = Math.max(0, n - Math.round(bestLag * 1.4)); k < n; k++) {
+    if (dp[k] > bestEnd) {
+      bestEnd = dp[k];
+      cur = k;
     }
   }
-  return { beats, bpm };
+
+  const gridIdx: number[] = [];
+  while (cur >= 0) {
+    gridIdx.push(cur);
+    cur = back[cur];
+  }
+  gridIdx.reverse();
+
+  // Snap each tracked beat to sharpest nearby transient peak (±40ms) and discard silent regions
+  const minOnset = 0.08 + (1 - sensNorm) * 0.28;
+  const snapped: { idx: number; str: number }[] = [];
+  for (const g of gridIdx) {
+    let peakI = g;
+    let peakV = odf[g];
+    for (let k = Math.max(1, g - 4); k <= Math.min(n - 2, g + 4); k++) {
+      if (odf[k] > peakV) {
+        peakV = odf[k];
+        peakI = k;
+      }
+    }
+    const energyHere = lowE[peakI] + highE[peakI];
+    if (energyHere < 0.025) continue;
+    // If very weak and low sensitivity, skip quiet gaps; otherwise keep grid beat if audible
+    if (peakV < minOnset * 0.35 && sensNorm < 0.5) continue;
+    if (!snapped.length || peakI - snapped[snapped.length - 1].idx >= 18) {
+      snapped.push({ idx: peakI, str: peakV });
+    }
+  }
+
+  // At high sensitivity (>65%), also inject strong off-beat snare/kick transients missed by the main pulse
+  if (sensNorm > 0.65) {
+    const extraThr = 1.45 - (sensNorm - 0.65) * 1.5;
+    for (let k = 2; k < n - 2; k++) {
+      if (odf[k] > extraThr && odf[k] >= odf[k - 1] && odf[k] > odf[k + 1]) {
+        if (!snapped.some((s) => Math.abs(s.idx - k) < 16)) snapped.push({ idx: k, str: odf[k] });
+      }
+    }
+    snapped.sort((a, b) => a.idx - b.idx);
+  }
+
+  if (!snapped.length) return { beats: [], points: [], bpm };
+
+  // Identify 4/4 downbeat phase from low-end + onset accent sum
+  const phaseScore = [0, 0, 0, 0];
+  for (let i = 0; i < snapped.length; i++) {
+    const idx = snapped[i].idx;
+    phaseScore[i % 4] += snapped[i].str * 0.7 + lowE[idx] * 0.6;
+  }
+  let downPhase = 0;
+  for (let p = 1; p < 4; p++) if (phaseScore[p] > phaseScore[downPhase]) downPhase = p;
+
+  const strMax = Math.max(0.2, ...snapped.map((s) => s.str));
+  const points: BeatPoint[] = snapped.map((s, i) => ({
+    t: Number((from + s.idx * hopSec).toFixed(3)),
+    strength: clamp(s.str / strMax, 0.1, 1),
+    downbeat: i % 4 === downPhase,
+  }));
+
+  return {
+    beats: points.map((p) => p.t),
+    points,
+    bpm,
+  };
 }
 
 export function encodeWav(channels: Float32Array[], sampleRate: number): Blob {

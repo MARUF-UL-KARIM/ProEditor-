@@ -77,7 +77,7 @@ function AssetCard({ asset }: { asset: Asset }) {
   );
 }
 
-export function MediaPanel({ onImport }: { onImport: () => void }) {
+export function MediaPanel({ onImport, embedded }: { onImport: () => void; embedded?: boolean }) {
   const assets = useStore((s) => s.project.assets);
   const [loadingSample, setLoadingSample] = useState(false);
   const [mattesOpen, setMattesOpen] = useState(false);
@@ -106,15 +106,17 @@ export function MediaPanel({ onImport }: { onImport: () => void }) {
   };
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PanelHeader
-        title="Media"
-        sub="Read straight from your disk. Nothing is uploaded."
-        right={
-          <Btn variant="primary" size="sm" onClick={onImport}>
-            <Upload size={13} /> Import
-          </Btn>
-        }
-      />
+      {!embedded && (
+        <PanelHeader
+          title="Media"
+          sub="Read straight from your disk. Nothing is uploaded."
+          right={
+            <Btn variant="primary" size="sm" onClick={onImport}>
+              <Upload size={13} /> Import
+            </Btn>
+          }
+        />
+      )}
       <div className="mb-2 flex shrink-0 flex-wrap items-center gap-1.5 px-3">
         <Btn size="sm" onClick={() => getState().addAdjustmentClip()}>
           <Layers size={12} /> Adjustment

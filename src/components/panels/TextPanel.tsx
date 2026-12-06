@@ -21,42 +21,47 @@ function addWithFont(family: string, label: string) {
   st.addTextClip({ text: 'আপনার লেখা', name: label, style });
 }
 
-export function TextPanel() {
+export function TextPanel({ embedded }: { embedded?: boolean } = {}) {
   useStore((s) => s.project.width);
   const customFonts = useCustomFonts();
   const fontFile = useRef<HTMLInputElement>(null);
 
+  const actionBtns = (
+    <div className="flex shrink-0 items-center gap-1.5">
+      <Btn size="sm" onClick={() => fontFile.current?.click()} title="Upload .ttf, .otf, .woff or .woff2 font">
+        <Upload size={12} /> Font
+      </Btn>
+      <Btn variant="primary" size="sm" onClick={() => addPreset(null)}>
+        <Plus size={13} /> Add text
+      </Btn>
+      <input
+        ref={fontFile}
+        type="file"
+        accept=".ttf,.otf,.woff,.woff2"
+        multiple
+        hidden
+        onChange={async (e) => {
+          const files = e.target.files ? [...e.target.files] : [];
+          e.target.value = '';
+          if (!files.length) return;
+          const added = await uploadCustomFonts(files);
+          if (!added.length) return getState().toast('Could not load font file (.ttf/.otf/.woff2)', 'error');
+          getState().toast(`Loaded font “${added[0].label}”`, 'ok');
+        }}
+      />
+    </div>
+  );
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PanelHeader
-        title="Text"
-        sub="Added at the playhead. Drag it on the preview to place it."
-        right={
-          <div className="flex shrink-0 items-center gap-1.5">
-            <Btn size="sm" onClick={() => fontFile.current?.click()} title="Upload .ttf, .otf, .woff or .woff2 font">
-              <Upload size={12} /> Font
-            </Btn>
-            <Btn variant="primary" size="sm" onClick={() => addPreset(null)}>
-              <Plus size={13} /> Add text
-            </Btn>
-            <input
-              ref={fontFile}
-              type="file"
-              accept=".ttf,.otf,.woff,.woff2"
-              multiple
-              hidden
-              onChange={async (e) => {
-                const files = e.target.files ? [...e.target.files] : [];
-                e.target.value = '';
-                if (!files.length) return;
-                const added = await uploadCustomFonts(files);
-                if (!added.length) return getState().toast('Could not load font file (.ttf/.otf/.woff2)', 'error');
-                getState().toast(`Loaded font “${added[0].label}”`, 'ok');
-              }}
-            />
-          </div>
-        }
-      />
+      {embedded ? (
+        <div className="flex shrink-0 items-center justify-between gap-2 px-3 pb-2">
+          <span className="text-[11px] text-muted">Tap a style to add at playhead</span>
+          {actionBtns}
+        </div>
+      ) : (
+        <PanelHeader title="Text" sub="Added at the playhead. Drag it on the preview to place it." right={actionBtns} />
+      )}
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4">
         {customFonts.length > 0 && (
           <div className="mb-3 space-y-1.5">

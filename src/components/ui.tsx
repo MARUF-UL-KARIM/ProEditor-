@@ -54,11 +54,11 @@ export function Slider(p: {
 export function Section(p: { title: ReactNode; children: ReactNode; defaultOpen?: boolean; right?: ReactNode }) {
   const [open, setOpen] = useState(p.defaultOpen ?? true);
   return (
-    <section className="border-b border-line">
+    <section className="border-b border-line/75">
       <div className="flex items-center pr-3">
-        <button type="button" onClick={() => setOpen(!open)} className="flex flex-1 items-center gap-1.5 px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-[0.09em] text-muted hover:text-fg">
-          <ChevronDown size={13} className={cx('transition-transform', !open && '-rotate-90')} />
-          {p.title}
+        <button type="button" onClick={() => setOpen(!open)} className="flex flex-1 items-center gap-1.5 px-3 py-2.5 text-left text-[11px] font-semibold tracking-[0.04em] text-muted transition-colors hover:text-fg">
+          <ChevronDown size={13} className={cx('shrink-0 transition-transform duration-150', !open && '-rotate-90')} />
+          <span className="truncate">{p.title}</span>
         </button>
         {p.right}
       </div>
@@ -89,14 +89,14 @@ export function Toggle(p: { label: ReactNode; hint?: ReactNode; value: boolean; 
 
 export function Segmented<T extends string | number>(p: { value: T; options: { value: T; label: ReactNode; title?: string }[]; onChange: (v: T) => void; className?: string }) {
   return (
-    <div className={cx('flex rounded-lg bg-ink p-0.5', p.className)}>
+    <div className={cx('flex rounded-lg border border-line/60 bg-ink p-0.5', p.className)}>
       {p.options.map((o) => (
         <button
           key={String(o.value)}
           type="button"
           title={o.title}
           onClick={() => p.onChange(o.value)}
-          className={cx('flex min-h-7 flex-1 items-center justify-center gap-1 rounded-md px-2 text-[12px] transition-colors', p.value === o.value ? 'bg-hover text-fg shadow-[inset_0_0_0_1px_var(--color-line-strong)]' : 'text-muted hover:text-fg')}
+          className={cx('flex min-h-7 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 text-[12px] font-medium transition-colors', p.value === o.value ? 'bg-hover text-fg shadow-[inset_0_0_0_1px_var(--color-line-strong)]' : 'text-muted hover:text-fg')}
         >
           {o.label}
         </button>
@@ -112,7 +112,7 @@ export function Select<T extends string>(p: { value: T; onChange: (v: T) => void
         aria-label={p.label}
         value={p.value}
         onChange={(e) => p.onChange(e.target.value as T)}
-        className="h-8 w-full cursor-pointer appearance-none rounded-lg border border-line bg-ink pl-2.5 pr-7 text-[12.5px] text-fg hover:border-line-strong"
+        className="h-8 w-full cursor-pointer appearance-none rounded-lg border border-line bg-ink pl-2.5 pr-7 text-[12.5px] text-fg transition-colors hover:border-line-strong"
       >
         {p.children}
       </select>
@@ -142,10 +142,10 @@ export function Btn({ variant = 'soft', size = 'md', active, className, children
       type="button"
       {...rest}
       className={cx(
-        'inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg font-medium transition-colors disabled:opacity-40',
+        'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg font-medium transition-colors disabled:opacity-40',
         size === 'sm' && 'h-7 px-2.5 text-[12px]',
         size === 'md' && 'h-8 px-3 text-[12.5px]',
-        size === 'lg' && 'h-10 px-4 text-[13.5px]',
+        size === 'lg' && 'h-9 px-4 text-[13px]',
         variant === 'primary' && 'bg-accent text-accent-ink hover:bg-accent-soft',
         variant === 'soft' && (active ? 'bg-hover text-fg shadow-[inset_0_0_0_1px_var(--color-accent)]' : 'bg-raised text-fg shadow-[inset_0_0_0_1px_var(--color-line)] hover:bg-hover'),
         variant === 'ghost' && (active ? 'bg-hover text-accent' : 'text-muted hover:bg-hover hover:text-fg'),
@@ -190,9 +190,9 @@ export function Note({ children, className }: { children: ReactNode; className?:
 
 export function PanelHeader({ title, sub, right }: { title: string; sub?: ReactNode; right?: ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-2 px-3 pb-2 pt-3">
-      <div>
-        <h2 className="text-[15px] font-semibold tracking-tight text-fg">{title}</h2>
+    <div className="flex shrink-0 items-start justify-between gap-2 px-3 pb-2.5 pt-3">
+      <div className="min-w-0">
+        <h2 className="font-display text-[14px] font-semibold tracking-tight text-fg">{title}</h2>
         {sub && <p className="mt-0.5 text-[11.5px] leading-snug text-muted">{sub}</p>}
       </div>
       {right}

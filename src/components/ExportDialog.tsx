@@ -57,13 +57,26 @@ export function ExportDialog() {
     abort.current = new AbortController();
     started.current = performance.now();
     try {
+      const previewCanvas = document.createElement('canvas');
+      previewCanvas.className = 'max-h-full max-w-full rounded-lg object-contain';
+      previewCanvas.style.cssText = 'max-height:100%;max-width:100%;width:auto;height:auto;';
+      let previewCtx: CanvasRenderingContext2D | null = null;
+      holder.current?.replaceChildren(previewCanvas);
+
       const res = await exportVideo(project, {
         ...o,
         signal: abort.current.signal,
-        onCanvas: (c) => {
-          c.className = 'max-h-full max-w-full rounded-lg object-contain';
-          c.style.cssText = 'max-height:100%;max-width:100%;width:auto;height:auto;';
-          holder.current?.replaceChildren(c);
+        onPreview: (src) => {
+          const maxSide = 480;
+          const k = Math.min(1, maxSide / Math.max(1, src.width, src.height));
+          const pw = Math.max(2, Math.round(src.width * k));
+          const ph = Math.max(2, Math.round(src.height * k));
+          if (previewCanvas.width !== pw || previewCanvas.height !== ph) {
+            previewCanvas.width = pw;
+            previewCanvas.height = ph;
+            previewCtx = previewCanvas.getContext('2d', { alpha: false });
+          }
+          previewCtx?.drawImage(src, 0, 0, pw, ph);
         },
         onProgress: (p) => {
           setProg(p);

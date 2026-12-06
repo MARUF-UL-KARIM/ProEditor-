@@ -30,10 +30,12 @@ export function sanitizeProject(p: Project): Project {
     assets: p.assets ?? [],
     clips: (p.clips ?? []).map((c) => {
       const def = makeClip({ type: c.type, trackId: c.trackId });
+      const legacyBakedLook = c.look && c.look !== 'none' && c.look !== 'custom' && c.lookIntensity === undefined;
       return {
         ...def,
         ...c,
-        filters: { ...def.filters, ...(c.filters ?? {}) },
+        lookIntensity: c.lookIntensity ?? 100,
+        filters: legacyBakedLook ? { ...def.filters } : { ...def.filters, ...(c.filters ?? {}) },
         style: { ...def.style, ...(c.style ?? {}) },
         crop: { ...def.crop!, ...(c.crop ?? {}) },
         shapeMask: { ...def.shapeMask!, ...(c.shapeMask ?? {}) },

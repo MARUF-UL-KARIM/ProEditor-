@@ -152,3 +152,18 @@ export async function generateSampleClip(): Promise<File> {
   if (!target.buffer) throw new Error('Sample clip encoding failed');
   return new File([target.buffer], `Sample motion clip.${ext}`, { type: mime });
 }
+
+export async function fetchOrGenerateSampleClip(): Promise<File> {
+  try {
+    const res = await fetch('/sample/sample-clip.mp4');
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.startsWith('video/')) {
+      const blob = await res.blob();
+      if (blob.size > 10_000) return new File([blob], 'Sample clip.mp4', { type: 'video/mp4' });
+    }
+  } catch {
+    /* fall back to generated sample */
+  }
+  return generateSampleClip();
+}
+

@@ -52,7 +52,7 @@ class Engine {
 
   constructor() {
     useStore.subscribe((s, prev) => {
-      if (s.project !== prev.project || s.time !== prev.time || s.mediaTick !== prev.mediaTick) this.dirty = true;
+      if (s.project !== prev.project || s.time !== prev.time || s.mediaTick !== prev.mediaTick || s.compareOriginal !== prev.compareOriginal) this.dirty = true;
       if (s.playing && (s.project.clips !== prev.project.clips || s.project.tracks !== prev.project.tracks || s.mediaTick !== prev.mediaTick)) this.queueReschedule();
     });
     setFontListener(() => (this.dirty = true));
@@ -101,6 +101,21 @@ class Engine {
       this.trackingFrames.delete(clipId);
     }
     this.dirty = true;
+  }
+
+  /** Live source frame for a clip (video element, tracking canvas, or image) for real-time filter thumbnails. */
+  previewSourceFor(clipId?: string, assetId?: string): TexImageSource | null {
+    if (clipId) {
+      const tr = this.trackingFrames.get(clipId);
+      if (tr) return tr;
+      const vid = this.videos.get(clipId)?.el;
+      if (vid && vid.readyState >= 2 && vid.videoWidth > 0) return vid;
+    }
+    if (assetId) {
+      const img = runtime.get(assetId)?.image;
+      if (img) return img;
+    }
+    return null;
   }
 
   private safeAudioCtx(): AudioContext | null {
@@ -522,6 +537,7 @@ class Engine {
         stamp: (c) => (this.trackingFrames.has(c.id) ? t : (this.videos.get(c.id)?.el.currentTime ?? 0)),
         segment: segmentFrame,
         pixelScale: this.pixelScale,
+        ungraded: useStore.getState().compareOriginal,
       });
       this.comp.render(items, project.width, project.height, project.background, t, { mode: project.bgMode, color2: project.bgColor2, angle: project.bgAngle });
     }

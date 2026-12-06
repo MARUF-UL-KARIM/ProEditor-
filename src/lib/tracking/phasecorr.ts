@@ -221,20 +221,26 @@ export class PhaseWindow {
       }
       const by = (best / n) | 0;
       const bx = best - by * n;
-      // sidelobe statistics away from the peak
+      // sidelobe statistics away from the peak (compute total energy, then subtract 5×5 peak neighbourhood)
       let sum = 0;
       let sum2 = 0;
-      let cnt = 0;
-      for (let y = 0; y < n; y++) {
-        const dy = Math.abs(y - by);
+      for (let i = 0; i < len; i++) {
+        const v = cr[i];
+        sum += v;
+        sum2 += v * v;
+      }
+      let cnt = len;
+      const yMin = by - 2 < 0 ? 0 : by - 2;
+      const yMax = by + 2 >= n ? n - 1 : by + 2;
+      const xMin = bx - 2 < 0 ? 0 : bx - 2;
+      const xMax = bx + 2 >= n ? n - 1 : bx + 2;
+      for (let y = yMin; y <= yMax; y++) {
         const row = y * n;
-        for (let x = 0; x < n; x++) {
-          const dx = Math.abs(x - bx);
-          if (dx <= 2 && dy <= 2) continue;
+        for (let x = xMin; x <= xMax; x++) {
           const v = cr[row + x];
-          sum += v;
-          sum2 += v * v;
-          cnt++;
+          sum -= v;
+          sum2 -= v * v;
+          cnt--;
         }
       }
       const mu = cnt ? sum / cnt : 0;
@@ -267,6 +273,9 @@ export class PhaseWindow {
   }
 }
 
+let srXOff = new Int32Array(0);
+let srYRow = new Int32Array(0);
+
 /**
  * Fill `out` (n×n) with the luma of the frame rectangle centred on (cx, cy) with half-extents (hx, hy).
  * Each cell averages a small box of frame pixels, so a coarse window still sees an anti-aliased picture — plain
@@ -282,22 +291,55 @@ export function sampleRect(rgba: Uint8ClampedArray | Uint8Array, fw: number, fh:
   const maxX = fw - 1;
   const maxY = fh - 1;
   const inv = 0.00390625 / (tapsX * tapsY);
+
+  const needX = n * tapsX;
+  const needY = n * tapsY;
+  if (srXOff.length < needX) srXOff = new Int32Array(needX);
+  if (srYRow.length < needY) srYRow = new Int32Array(needY);
+
+  for (let i = 0; i < n; i++) {
+    const baseX = x0 + (i + 0.5) * sx;
+    const dst = i * tapsX;
+    for (let tx = 0; tx < tapsX; tx++) {
+      let px = Math.round(baseX + ((tx + 0.5) / tapsX - 0.5) * sx);
+      if (px < 0) px = 0;
+      else if (px > maxX) px = maxX;
+      srXOff[dst + tx] = px << 2;
+    }
+  }
+  for (let j = 0; j < n; j++) {
+    const baseY = y0 + (j + 0.5) * sy;
+    const dst = j * tapsY;
+    for (let ty = 0; ty < tapsY; ty++) {
+      let py = Math.round(baseY + ((ty + 0.5) / tapsY - 0.5) * sy);
+      if (py < 0) py = 0;
+      else if (py > maxY) py = maxY;
+      srYRow[dst + ty] = (py * fw) << 2;
+    }
+  }
+
+  if (tapsX === 1 && tapsY === 1) {
+    for (let j = 0; j < n; j++) {
+      const dst = j * n;
+      const row = srYRow[j];
+      for (let i = 0; i < n; i++) {
+        const p = row + srXOff[i];
+        out[dst + i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) * inv;
+      }
+    }
+    return;
+  }
+
   for (let j = 0; j < n; j++) {
     const dst = j * n;
-    const baseY = y0 + (j + 0.5) * sy;
+    const yBase = j * tapsY;
     for (let i = 0; i < n; i++) {
-      const baseX = x0 + (i + 0.5) * sx;
+      const xBase = i * tapsX;
       let acc = 0;
       for (let ty = 0; ty < tapsY; ty++) {
-        let py = Math.round(baseY + ((ty + 0.5) / tapsY - 0.5) * sy);
-        if (py < 0) py = 0;
-        else if (py > maxY) py = maxY;
-        const row = py * fw;
+        const row = srYRow[yBase + ty];
         for (let tx = 0; tx < tapsX; tx++) {
-          let px = Math.round(baseX + ((tx + 0.5) / tapsX - 0.5) * sx);
-          if (px < 0) px = 0;
-          else if (px > maxX) px = maxX;
-          const p = (row + px) << 2;
+          const p = row + srXOff[xBase + tx];
           acc += 77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2];
         }
       }
@@ -323,6 +365,7 @@ export class PixelMotion {
   private lhx = 0;
   private lhy = 0;
   private pending = false;
+  private globalPending = false;
   private primed = false;
   private prevRgba: Uint8ClampedArray | null = null;
   private prevW = 0;
@@ -344,6 +387,7 @@ export class PixelMotion {
     this.local.reset();
     this.primed = false;
     this.pending = false;
+    this.globalPending = false;
     this.prevRgba = null;
     this.gdx = this.gdy = this.ldx = this.ldy = 0;
     this.gOk = this.lOk = false;
@@ -357,6 +401,25 @@ export class PixelMotion {
     this.pending = false;
     this.primed = true;
     this.update(f, Math.max(bw, bh));
+  }
+
+  /** Zero-FFT external frame sync: cache frame pointer lazily so calm external frames pay zero FFT cost. */
+  syncFast(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number, gdx = 0, gdy = 0, gOk = false): void {
+    const size = Math.max(bw, bh);
+    this.lcx = cx;
+    this.lcy = cy;
+    this.lhx = this.lhy = Math.max(size * 0.9, Math.min(size * 0.9, 160));
+    this.primed = true;
+    this.pending = true;
+    this.globalPending = true;
+    this.prevRgba = f.rgba;
+    this.prevW = f.w;
+    this.prevH = f.h;
+    this.gdx = gdx;
+    this.gdy = gdy;
+    this.gOk = gOk;
+    this.shake = gOk && Math.hypot(gdx, gdy) > Math.max(3, size * 0.22);
+    this.lOk = false;
   }
 
   /**
@@ -383,9 +446,18 @@ export class PixelMotion {
       return;
     }
     // ── camera motion: the whole picture at 64×64 ──
-    sampleRect(rgba, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.gbuf);
     this.global.scaleX = f.w / GLOBAL_N;
     this.global.scaleY = f.h / GLOBAL_N;
+    if (this.globalPending) {
+      if (this.prevRgba && this.prevW === f.w && this.prevH === f.h) {
+        sampleRect(this.prevRgba, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.gbuf);
+        this.global.setReference(this.gbuf);
+      } else {
+        this.global.reset();
+      }
+      this.globalPending = false;
+    }
+    sampleRect(rgba, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.gbuf);
     const g = this.global.update(this.gbuf);
     if (g) {
       this.gdx = g.dx;

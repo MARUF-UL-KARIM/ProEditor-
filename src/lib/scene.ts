@@ -1,7 +1,7 @@
 import type { Clip, Project } from '../types';
 import type { Layer } from './anim';
 import type { DrawItem, MaskData } from './compositor';
-import { DEFAULT_BORDER, DEFAULT_CROP, DEFAULT_EFFECT, DEFAULT_FILTERS, DEFAULT_SHADOW, DEFAULT_SHAPE_MASK } from './defaults';
+import { DEFAULT_BORDER, DEFAULT_CROP, DEFAULT_EFFECT, DEFAULT_FILTERS, DEFAULT_SHADOW, DEFAULT_SHAPE_MASK, resolveClipGrade } from './defaults';
 import { runtime } from './runtime';
 import { renderText } from './textRender';
 import { projectPerspectiveQuad } from './tracking/math';
@@ -15,6 +15,8 @@ export interface SceneIO {
   segment: (key: string, source: TexImageSource, stamp: string | number) => MaskData | null;
   /** output pixels per project pixel */
   pixelScale: number;
+  /** Preview-only Before/After Original compare mode */
+  ungraded?: boolean;
 }
 
 export function mediaBaseSize(project: Project, clip: Clip): { w: number; h: number } {
@@ -87,6 +89,7 @@ export function buildDrawItems(project: Project, layers: Layer[], io: SceneIO): 
   for (const l of layers) {
     const c = l.clip;
     if (c.type === 'adjustment') {
+      if (io.ungraded) continue;
       items.push({
         key: 'adj:' + c.id,
         source: null,
@@ -101,6 +104,7 @@ export function buildDrawItems(project: Project, layers: Layer[], io: SceneIO): 
         opacity: clamp(l.opacity, 0, 1),
         flipH: false,
         filters: c.filters,
+        grade: resolveClipGrade(c.look, c.lookIntensity, c.filters),
         blurAdd: l.blurAdd,
         chroma: c.chroma,
         mask: null,
@@ -158,6 +162,8 @@ export function buildDrawItems(project: Project, layers: Layer[], io: SceneIO): 
       (Math.abs(l.perspX) > 0.05 || Math.abs(l.perspY) > 0.05
         ? projectPerspectiveQuad(cx, cy, sw, sh, l.rotation, l.perspX, l.perspY)
         : undefined);
+    const rgbSplitAdd = l.rgbAdd ?? 0;
+    const effFilters = rgbSplitAdd > 0 ? { ...c.filters, rgbSplit: clamp((c.filters.rgbSplit ?? 0) + rgbSplitAdd, 0, 100) } : c.filters;
     items.push({
       key,
       source,
@@ -173,7 +179,8 @@ export function buildDrawItems(project: Project, layers: Layer[], io: SceneIO): 
       flipH: c.flipH,
       flipV: c.flipV,
       crop: c.type === 'text' ? undefined : crop,
-      filters: c.filters,
+      filters: io.ungraded ? DEFAULT_FILTERS : effFilters,
+      grade: io.ungraded ? undefined : resolveClipGrade(c.look, c.lookIntensity, effFilters),
       blurAdd: l.blurAdd,
       chroma: c.chroma,
       mask: mask && c.type === 'image' ? { ...mask } : mask,

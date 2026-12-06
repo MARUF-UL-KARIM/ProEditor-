@@ -1,39 +1,29 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-  Captions,
+  AudioWaveform,
   ChevronDown,
   ChevronLeft,
-  Code2,
   Copy,
   Crosshair,
   Film,
   Gauge,
-  Layers,
-  Mic,
   Palette,
   Scissors,
   SlidersHorizontal,
   Sparkles,
-  Sticker,
   SunMedium,
   Trash2,
   Type,
   Upload,
   Volume2,
   Wand2,
-  Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react';
 import { ExportDialog } from './components/ExportDialog';
 import { Inspector } from './components/Inspector';
-import { CaptionsPanel } from './components/panels/CaptionsPanel';
-import { EffectsPanel, LooksPanel, TransitionsPanel } from './components/panels/EffectsPanels';
-import { MediaPanel } from './components/panels/MediaPanel';
-import { OverlayPanel } from './components/panels/OverlayPanel';
+import { LooksPanel } from './components/panels/EffectsPanels';
 import { ScriptPanel } from './components/panels/ScriptPanel';
-import { StickersPanel } from './components/panels/StickersPanel';
-import { TextPanel } from './components/panels/TextPanel';
-import { VoicePanel } from './components/panels/VoicePanel';
+import { AudioHubPanel, EffectsHubPanel, MediaHubPanel, TextHubPanel } from './components/panels/StudioHubs';
 import { TrackingPanel } from './components/panels/TrackingPanel';
 import { Preview, Transport } from './components/Preview';
 import { Timeline } from './components/Timeline';
@@ -46,19 +36,40 @@ import { initPersistence } from './lib/persist';
 import { getState, projectDuration, useStore } from './lib/store';
 import type { Clip, PanelId } from './types';
 
-const TABS: { id: Exclude<PanelId, null | 'inspector'>; label: string; icon: ComponentType<{ size?: number; strokeWidth?: number }> }[] = [
+type PillarId = 'media' | 'beats' | 'text' | 'looks' | 'effects' | 'tracking';
+
+const TABS: { id: PillarId; label: string; icon: ComponentType<{ size?: number; strokeWidth?: number }> }[] = [
   { id: 'media', label: 'Media', icon: Film },
-  { id: 'overlay', label: 'Overlay', icon: Layers },
+  { id: 'beats', label: 'Audio', icon: AudioWaveform },
   { id: 'text', label: 'Text', icon: Type },
-  { id: 'tracking', label: 'Track', icon: Crosshair },
-  { id: 'stickers', label: 'Stickers', icon: Sticker },
-  { id: 'captions', label: 'Captions', icon: Captions },
-  { id: 'voice', label: 'Voice', icon: Mic },
-  { id: 'looks', label: 'Looks', icon: Palette },
+  { id: 'looks', label: 'Color', icon: Palette },
   { id: 'effects', label: 'Effects', icon: Sparkles },
-  { id: 'transitions', label: 'Transitions', icon: Zap },
-  { id: 'script', label: 'Script', icon: Code2 },
+  { id: 'tracking', label: 'Track', icon: Crosshair },
 ];
+
+function pillarOf(id: PanelId): PillarId | null {
+  switch (id) {
+    case 'media':
+    case 'overlay':
+      return 'media';
+    case 'beats':
+    case 'voice':
+      return 'beats';
+    case 'text':
+    case 'captions':
+    case 'stickers':
+      return 'text';
+    case 'looks':
+      return 'looks';
+    case 'effects':
+    case 'transitions':
+      return 'effects';
+    case 'tracking':
+      return 'tracking';
+    default:
+      return null;
+  }
+}
 
 type ClipEditBtn = {
   id: string;
@@ -135,6 +146,7 @@ function PanelBody({
   id,
   onImport,
   onImportOverlay,
+  onImportAudio,
   onOpenPanel,
   onDone,
   inspectorTab,
@@ -143,6 +155,7 @@ function PanelBody({
   id: PanelId;
   onImport: () => void;
   onImportOverlay: () => void;
+  onImportAudio: () => void;
   onOpenPanel: (p: Exclude<PanelId, null>) => void;
   onDone?: () => void;
   inspectorTab?: string;
@@ -150,25 +163,30 @@ function PanelBody({
 }) {
   switch (id) {
     case 'media':
-      return <MediaPanel onImport={onImport} />;
     case 'overlay':
-      return <OverlayPanel onImportOverlay={onImportOverlay} onOpenPanel={onOpenPanel} onDone={onDone} />;
-    case 'text':
-      return <TextPanel />;
-    case 'stickers':
-      return <StickersPanel />;
-    case 'captions':
-      return <CaptionsPanel />;
+      return (
+        <MediaHubPanel
+          tab={id}
+          onImport={onImport}
+          onImportOverlay={onImportOverlay}
+          onOpenPanel={onOpenPanel}
+          onDone={onDone}
+        />
+      );
+    case 'beats':
     case 'voice':
-      return <VoicePanel />;
+      return <AudioHubPanel tab={id} onImportAudio={onImportAudio} onOpenPanel={onOpenPanel} />;
+    case 'text':
+    case 'captions':
+    case 'stickers':
+      return <TextHubPanel tab={id} onOpenPanel={onOpenPanel} />;
+    case 'effects':
+    case 'transitions':
+      return <EffectsHubPanel tab={id} onOpenPanel={onOpenPanel} />;
     case 'looks':
       return <LooksPanel />;
-    case 'effects':
-      return <EffectsPanel />;
-    case 'transitions':
-      return <TransitionsPanel />;
     case 'script':
-      return <ScriptPanel />;
+      return <ScriptPanel onClose={() => onOpenPanel('media')} />;
     case 'tracking':
       return <TrackingPanel />;
     case 'inspector':
@@ -228,14 +246,15 @@ export default function App() {
     if (!inp) return;
     inp.accept =
       target?.mode === 'overlay' || target?.mode === 'video'
-        ? 'video/*,image/*,.mkv,.mov'
+        ? 'video/*,image/*,.mkv,.mov,.3gp,.avi,.ts'
         : target?.mode === 'audio'
-          ? 'audio/*,video/*,.mp3,.wav,.m4a,.flac,.aac,.ogg,.mkv,.mov'
-          : 'video/*,audio/*,image/*,.mkv,.mov,.m4a,.flac';
+          ? 'audio/*,video/*,.mp3,.wav,.wave,.m4a,.m4b,.m4r,.aac,.flac,.ogg,.oga,.opus,.weba,.wma,.amr,.awb,.3gp,.3ga,.aif,.aiff,.mka,.caf,.mp2,.mkv,.mov,.mp4,.webm'
+          : 'video/*,audio/*,image/*,.mkv,.mov,.m4a,.m4b,.flac,.aac,.ogg,.oga,.opus,.weba,.wma,.amr,.3gp,.aif,.aiff,.mka,.caf';
     inp.click();
   }, []);
   const onImport = useCallback(() => openImport(), [openImport]);
   const onImportOverlay = useCallback((trackId?: string) => openImport({ mode: 'overlay', trackId }), [openImport]);
+  const onImportAudio = useCallback(() => openImport({ mode: 'audio' }), [openImport]);
 
   const takeFiles = useCallback(async (files: FileList | File[]) => {
     const target = importTarget.current;
@@ -277,7 +296,10 @@ export default function App() {
   useEffect(() => {
     installApi();
     void initPersistence();
-    if ('serviceWorker' in navigator && import.meta.env.PROD) navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    const cap = (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+    if ('serviceWorker' in navigator && import.meta.env.PROD && !cap?.isNativePlatform?.()) {
+      navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    }
   }, []);
 
   useEffect(() => {
@@ -295,8 +317,10 @@ export default function App() {
       const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
       let handled = true;
       if (k === ' ') engine.toggle();
-      else if (mod && k === 'z') (e.shiftKey ? st.redo() : st.undo());
-      else if (mod && k === 'y') st.redo();
+      else if (mod && k === 'z') {
+        if (e.shiftKey) st.redo();
+        else st.undo();
+      } else if (mod && k === 'y') st.redo();
       else if (mod && k === 'b') st.splitAtPlayhead();
       else if (mod && k === 'd') st.duplicateSelected();
       else if (mod && k === 'c') st.copy();
@@ -342,7 +366,9 @@ export default function App() {
   };
 
   const desktopPanel = panel && panel !== 'inspector' ? panel : 'media';
+  const activePillar = pillarOf(desktopPanel);
   const activeSheet = !hasSelection && sheet === 'inspector' ? null : sheet;
+  const activeSheetPillar = pillarOf(activeSheet);
 
   return (
     <div
@@ -372,7 +398,7 @@ export default function App() {
       {compact ? (
         <>
           <div className="flex min-h-0 flex-[0_0_41%] flex-col">
-            <Preview />
+            <Preview onImport={onImport} />
             <Transport compact />
           </div>
           <div className="min-h-0 flex-1 border-t border-line">
@@ -459,7 +485,7 @@ export default function App() {
               </>
             ) : (
               TABS.map((t) => (
-                <button key={t.id} type="button" onClick={() => setSheet(t.id)} className={cx('flex min-w-[58px] flex-1 shrink-0 flex-col items-center gap-0.5 py-2 text-[10px]', activeSheet === t.id ? 'text-accent' : 'text-muted active:text-fg')}>
+                <button key={t.id} type="button" onClick={() => setSheet(t.id)} className={cx('flex min-w-[56px] flex-1 shrink-0 flex-col items-center gap-0.5 py-2 text-[10px] font-medium', activeSheetPillar === t.id ? 'text-accent' : 'text-muted active:text-fg')}>
                   <t.icon size={19} />
                   {t.label}
                 </button>
@@ -484,6 +510,7 @@ export default function App() {
                     id={activeSheet}
                     onImport={onImport}
                     onImportOverlay={() => onImportOverlay()}
+                    onImportAudio={onImportAudio}
                     onOpenPanel={(p) => setSheet(p)}
                     onDone={() => setSheet(null)}
                     inspectorTab={inspectorTab}
@@ -497,25 +524,28 @@ export default function App() {
       ) : (
         <>
           <div className="flex min-h-0 flex-1">
-            <nav className="flex w-[64px] shrink-0 flex-col items-center gap-0.5 border-r border-line bg-panel py-2" aria-label="Tools">
-              {TABS.map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => getState().setPanel(t.id)}
-                  className={cx('relative flex w-[54px] flex-col items-center gap-1 rounded-xl py-2 text-[10px] transition-colors', desktopPanel === t.id ? 'bg-hover text-fg' : 'text-muted hover:bg-raised hover:text-fg')}
-                >
-                  {desktopPanel === t.id && <span className="absolute -left-[5px] top-2.5 h-6 w-[3px] rounded-r bg-accent" />}
-                  <t.icon size={18} strokeWidth={desktopPanel === t.id ? 2.2 : 1.8} />
-                  {t.label}
-                </button>
-              ))}
+            <nav className="scroll-thin flex w-[68px] shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-line bg-panel py-2.5" aria-label="Tools">
+              {TABS.map((t) => {
+                const active = activePillar === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => getState().setPanel(t.id)}
+                    className={cx('relative flex w-[56px] flex-col items-center gap-1 rounded-xl py-2.5 text-[10.5px] font-medium transition-colors', active ? 'bg-hover text-fg' : 'text-muted hover:bg-raised hover:text-fg')}
+                  >
+                    {active && <span className="absolute -left-[6px] top-3 h-5 w-[3px] rounded-r bg-accent" />}
+                    <t.icon size={18} strokeWidth={active ? 2.1 : 1.75} />
+                    {t.label}
+                  </button>
+                );
+              })}
             </nav>
-            <aside className="w-[292px] shrink-0 border-r border-line bg-panel xl:w-[320px]">
-              <PanelBody id={desktopPanel} onImport={onImport} onImportOverlay={() => onImportOverlay()} onOpenPanel={(p) => getState().setPanel(p)} />
+            <aside className="w-[296px] shrink-0 border-r border-line bg-panel xl:w-[322px]">
+              <PanelBody id={desktopPanel} onImport={onImport} onImportOverlay={() => onImportOverlay()} onImportAudio={onImportAudio} onOpenPanel={(p) => getState().setPanel(p)} />
             </aside>
             <main className="flex min-w-0 flex-1 flex-col">
-              <Preview />
+              <Preview onImport={onImport} />
               <Transport compact={false} />
             </main>
             <aside className="w-[288px] shrink-0 border-l border-line bg-panel xl:w-[316px]">
@@ -534,7 +564,7 @@ export default function App() {
         type="file"
         multiple
         hidden
-        accept="video/*,audio/*,image/*,.mkv,.mov,.m4a,.flac"
+        accept="video/*,audio/*,image/*,.mp3,.wav,.mkv,.mov,.m4a,.m4b,.flac,.aac,.ogg,.oga,.opus,.weba,.wma,.amr,.3gp,.aif,.aiff,.mka,.caf"
         onChange={(e) => {
           const files = e.target.files ? [...e.target.files] : [];
           e.target.value = '';

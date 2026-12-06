@@ -33,16 +33,20 @@ import {
   Type,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
+import { applyTransition } from '../lib/actions';
 import { transitionDuration } from '../lib/anim';
+import { TRANSITIONS } from '../lib/defaults';
 import { engine } from '../lib/engine';
 import { importFiles } from '../lib/media';
 import { PEAKS_PER_SEC, runtime } from '../lib/runtime';
 import { clipEnd, getState, projectDuration, useStore } from '../lib/store';
 import { clamp, formatClock } from '../lib/util';
 import type { AnimProp, Asset, Clip, Track, TrackKind } from '../types';
-import { cx, IconBtn } from './ui';
+import { Btn, cx, IconBtn, Slider } from './ui';
+import { TransitionPicker } from './VisualPickers';
 
 const ROW_H: Record<TrackKind, number> = { video: 60, text: 32, audio: 46 };
 const RULER_H = 28;
@@ -165,19 +169,23 @@ const ClipView = memo(function ClipView({ clip, asset, zoom, leadW, rowH, select
           <div className="pointer-events-none absolute inset-y-0 left-0 border-r border-white/50 bg-[repeating-linear-gradient(135deg,rgba(255,255,255,0.4)_0_3px,rgba(0,0,0,0.25)_3px_6px)]" style={{ width: trW }} title="Transition" />
         )}
         {width > 34 && (
-          <div className={cx('pointer-events-none absolute top-0 flex max-w-full items-center gap-1 px-1.5 text-[10.5px] font-medium leading-[16px]', selected && !locked ? 'left-3.5 [@media(pointer:coarse)]:left-5' : 'left-0', clip.type !== 'text' && 'rounded-br-md bg-black/50')} style={clip.type === 'text' ? { lineHeight: `${h}px` } : undefined}>
+          <div className={cx('pointer-events-none absolute top-0 flex max-w-full items-center gap-1.5 px-1.5 text-[10.5px] font-medium leading-[17px]', selected && !locked ? 'left-3.5 [@media(pointer:coarse)]:left-5' : 'left-0', clip.type !== 'text' && 'rounded-br-md bg-black/55')} style={clip.type === 'text' ? { lineHeight: `${h}px` } : undefined}>
             {clip.type === 'text' && <Type size={11} className="shrink-0 opacity-80" />}
             {clip.type === 'adjustment' && <Sparkles size={10} className="shrink-0 opacity-90" />}
             <span className="truncate">{clip.type === 'text' ? clip.text.replace(/\n/g, ' ') || 'Text' : clip.name || 'Adjustment'}</span>
-            {clip.speed !== 1 && <span className="shrink-0 rounded bg-white/25 px-1 font-mono text-[9px]">{clip.speed.toFixed(2).replace(/0$/, '')}×</span>}
-            {clip.reversed && <span className="shrink-0 rounded bg-warn/80 px-1 text-[9px] text-black">REV</span>}
-            {clip.speedRamp && clip.speedRamp !== 'none' && <span className="shrink-0 rounded bg-white/25 px-1 text-[9px]">ramp</span>}
-            {clip.effect && clip.effect.type !== 'none' && <span className="shrink-0 rounded bg-accent/85 px-1 text-[9px] text-black">FX</span>}
-            {clip.shapeMask && clip.shapeMask.shape !== 'none' && <span className="shrink-0 rounded bg-white/25 px-1 text-[9px]">mask</span>}
-            {missing && <span className="shrink-0 rounded bg-danger px-1 text-[9px] text-black">offline</span>}
-            {clip.removeBg && <span className="shrink-0 rounded bg-white/25 px-1 text-[9px]">cutout</span>}
-            {clip.tracking?.segments.length ? <span className="shrink-0 rounded bg-ok/80 px-1 text-[9px] text-black">tracked</span> : null}
-            {clip.attach && <span className="shrink-0 rounded bg-accent px-1 text-[9px] text-black">pinned</span>}
+            {missing && <span className="shrink-0 font-semibold text-red-300">Offline</span>}
+            {(() => {
+              const tags: string[] = [];
+              if (clip.speed !== 1) tags.push(`${clip.speed.toFixed(2).replace(/0$/, '')}×`);
+              if (clip.reversed) tags.push('Rev');
+              if (clip.speedRamp && clip.speedRamp !== 'none') tags.push('Ramp');
+              if (clip.effect && clip.effect.type !== 'none') tags.push('FX');
+              if (clip.shapeMask && clip.shapeMask.shape !== 'none') tags.push('Mask');
+              if (clip.removeBg) tags.push('Cutout');
+              if (clip.tracking?.segments.length) tags.push('Tracked');
+              if (clip.attach) tags.push('Pinned');
+              return tags.length ? <span className="shrink-0 truncate font-mono text-[9.5px] font-normal tabular-nums text-white/75">{tags.join(' · ')}</span> : null;
+            })()}
           </div>
         )}
         {clip.tracking?.segments.map((s) => {
@@ -381,6 +389,7 @@ export function Timeline({
   const [trackMenu, setTrackMenu] = useState(false);
   const [dropping, setDropping] = useState(false);
   const [edgeMenu, setEdgeMenu] = useState<{ clipId: string; edge: 'l' | 'r'; scrollLeft: number; scrollTop: number } | null>(null);
+  const [cutMenu, setCutMenu] = useState<{ clipId: string; ax: number; ay: number } | null>(null);
   const headerW = compact ? 48 : 194;
   const trackViewW = Math.max(0, viewW - headerW);
   const leadW = Math.floor(trackViewW / 2);
@@ -491,6 +500,7 @@ export function Timeline({
     const sl = el?.scrollLeft ?? 0;
     const st = el?.scrollTop ?? 0;
     lastEdgeAt.current = performance.now();
+    setCutMenu(null);
     setEdgeMenu((cur) => (cur?.clipId === clip.id && cur.edge === edge ? null : { clipId: clip.id, edge, scrollLeft: sl, scrollTop: st }));
   }, []);
 
@@ -689,6 +699,7 @@ export function Timeline({
       if (progActual.current !== null && now < progUntil.current && Math.abs(el.scrollLeft - progActual.current) <= 2) return;
     } else {
       setEdgeMenu((c) => (c ? null : c));
+      setCutMenu((c) => (c ? null : c));
     }
     const maxT = Math.max(projectDuration(st.project), 0);
     if (maxT <= 0) return;
@@ -742,6 +753,7 @@ export function Timeline({
   const handleQuickAdd = useCallback(
     (track: Track, isMainVideo: boolean) => {
       setEdgeMenu(null);
+      setCutMenu(null);
       if (track.kind === 'text') {
         s().addTextClip({ trackId: track.id });
         s().toast('Added text overlay at playhead', 'ok');
@@ -772,6 +784,18 @@ export function Timeline({
     const top = placeAbove ? trackTop - 58 : trackTop + ROW_H[tracks[ti].kind] + 4;
     return { left, top, width: popupW };
   }, [edgeMenu, edgeMenuClip, headerW, leadW, tracks, viewW, zoom]);
+
+  const cutMenuClip = cutMenu ? clips.find((c) => c.id === cutMenu.clipId) : undefined;
+  const cutMenuPos = useMemo(() => {
+    if (!cutMenu || !cutMenuClip) return null;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+    const width = Math.min(340, vw - 16);
+    const estH = 385;
+    const left = clamp(cutMenu.ax - width * 0.5, 8, Math.max(8, vw - width - 8));
+    const top = cutMenu.ay - estH - 12 >= 8 ? cutMenu.ay - estH - 12 : clamp(cutMenu.ay + 18, 8, Math.max(8, vh - estH - 8));
+    return { left, top, width };
+  }, [cutMenu, cutMenuClip]);
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
@@ -854,7 +878,7 @@ export function Timeline({
           )}
         </div>
         <div className="flex-1" />
-        {!compact && <span className="mr-2 shrink-0 font-mono text-[11px] text-faint">{clips.length} clips · {formatClock(duration)}</span>}
+        {!compact && <span className="mr-2 shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-faint">{clips.length} {clips.length === 1 ? 'clip' : 'clips'} · {formatClock(duration)}</span>}
         <IconBtn label="Zoom out (−)" onClick={() => setZoomCentered(zoom / 1.4)}>
           <Minus size={15} />
         </IconBtn>
@@ -946,6 +970,31 @@ export function Timeline({
               const mainTrackEnd = isMainVideo ? list.reduce((m, c) => Math.max(m, clipEnd(c)), 0) : 0;
               const canUp = ti > 0 && (track.kind === 'audio' ? tracks[ti - 1].kind === 'audio' : tracks[ti - 1].kind !== 'audio');
               const canDown = ti < tracks.length - 1 && (track.kind === 'audio' ? tracks[ti + 1].kind === 'audio' : tracks[ti + 1].kind !== 'audio');
+              const cutSeams =
+                track.kind === 'video' && !track.locked
+                  ? (() => {
+                      const sorted = list
+                        .filter((c) => c.type === 'video' || c.type === 'image')
+                        .sort((a, b) => a.start - b.start);
+                      const seams: { clip: Clip; x: number; hasTr: boolean; label: string; glyph: string }[] = [];
+                      const tol = 1.5 / fps;
+                      for (let i = 1; i < sorted.length; i++) {
+                        const prev = sorted[i - 1];
+                        const next = sorted[i];
+                        if (Math.abs(clipEnd(prev) - next.start) <= tol && prev.duration * zoom >= 16 && next.duration * zoom >= 16) {
+                          const trDef = next.transitionIn ? TRANSITIONS.find((t) => t.id === next.transitionIn!.type) : undefined;
+                          seams.push({
+                            clip: next,
+                            x: leadW + next.start * zoom,
+                            hasTr: !!next.transitionIn,
+                            label: trDef ? `Transition: ${trDef.name} (click to edit)` : 'Add transition between clips',
+                            glyph: trDef?.glyph ?? '⇄',
+                          });
+                        }
+                      }
+                      return seams;
+                    })()
+                  : [];
               return (
                 <div key={track.id} className={cx('flex border-b border-line/70', track.kind === 'video' && 'bg-white/[0.012]')} style={{ height: h }}>
                   <TrackHeader track={track} isMainVideo={isMainVideo} compact={compact} width={headerW} height={h} canUp={canUp} canDown={canDown} onQuickAdd={handleQuickAdd} />
@@ -958,6 +1007,7 @@ export function Timeline({
                     onClick={(e) => {
                       if (e.target !== e.currentTarget) return;
                       setEdgeMenu(null);
+                      setCutMenu(null);
                       engine.seek(timeAt(e.clientX));
                       getState().select([]);
                     }}
@@ -981,6 +1031,33 @@ export function Timeline({
                         onEdgeTap={onEdgeTap}
                       />
                     ))}
+                    {cutSeams.map((seam) => {
+                      const active = cutMenu?.clipId === seam.clip.id;
+                      return (
+                        <button
+                          key={`cut:${seam.clip.id}`}
+                          type="button"
+                          title={seam.label}
+                          aria-label={seam.label}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEdgeMenu(null);
+                            const r = e.currentTarget.getBoundingClientRect();
+                            setCutMenu((cur) => (cur?.clipId === seam.clip.id ? null : { clipId: seam.clip.id, ax: r.left + r.width * 0.5, ay: r.top }));
+                          }}
+                          className={cx(
+                            'absolute z-[24] flex h-[22px] w-[22px] -translate-x-1/2 items-center justify-center rounded-md text-[11px] font-bold shadow-md transition-transform hover:scale-110 active:scale-95',
+                            seam.hasTr || active
+                              ? 'border border-white/40 bg-accent text-accent-ink'
+                              : 'border border-line-strong bg-panel/95 text-fg hover:border-accent hover:bg-accent hover:text-accent-ink',
+                          )}
+                          style={{ left: seam.x, top: (h - 22) * 0.5 }}
+                        >
+                          {seam.hasTr ? <span className="leading-none">{seam.glyph}</span> : <Plus size={12} strokeWidth={2.75} />}
+                        </button>
+                      );
+                    })}
                     {isMainVideo && clips.length > 0 && !track.locked && (
                       <button
                         type="button"
@@ -1050,6 +1127,78 @@ export function Timeline({
                   <span>{label}</span>
                 </button>
               ))}
+            </div>
+          </>
+        )}
+        {cutMenu && cutMenuClip && cutMenuPos && (
+          <>
+            <div className="fixed inset-0 z-[58]" onClick={() => setCutMenu(null)} />
+            <div
+              className="fixed z-[59] flex max-h-[min(395px,calc(100vh-16px))] flex-col overflow-hidden rounded-xl border border-line-strong bg-panel shadow-2xl"
+              style={{ left: cutMenuPos.left, top: cutMenuPos.top, width: cutMenuPos.width }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex shrink-0 items-center justify-between border-b border-line px-3 py-2">
+                <div className="min-w-0">
+                  <div className="truncate text-[12px] font-semibold text-fg">Transition at Cut</div>
+                  <div className="truncate text-[10.5px] text-muted">Into “{cutMenuClip.name}”</div>
+                </div>
+                <button type="button" aria-label="Close transition picker" onClick={() => setCutMenu(null)} className="flex h-6 w-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-fg">
+                  <X size={14} />
+                </button>
+              </div>
+              <div className="shrink-0 space-y-2 border-b border-line bg-raised/50 px-3 py-2">
+                <Slider
+                  label="Duration"
+                  value={cutMenuClip.transitionIn?.duration ?? 0.5}
+                  min={0.1}
+                  max={2}
+                  step={0.05}
+                  def={0.5}
+                  format={(v) => `${v.toFixed(2)}s`}
+                  onChange={(v) => {
+                    if (cutMenuClip.transitionIn) s().updateClip(cutMenuClip.id, { transitionIn: { ...cutMenuClip.transitionIn, duration: v } }, { coalesce: 'cuttrd' });
+                  }}
+                />
+              </div>
+              <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain p-2.5">
+                <TransitionPicker
+                  compact
+                  allowNone
+                  value={cutMenuClip.transitionIn?.type ?? null}
+                  onSelect={(type) => {
+                    const dur = cutMenuClip.transitionIn?.duration ?? 0.5;
+                    s().updateClip(cutMenuClip.id, { transitionIn: type ? { type, duration: dur } : null });
+                    if (type) {
+                      const trName = TRANSITIONS.find((t) => t.id === type)?.name ?? type;
+                      s().toast(`${trName} added`, 'ok');
+                    }
+                  }}
+                />
+              </div>
+              <div className="grid shrink-0 grid-cols-2 gap-1.5 border-t border-line bg-panel px-2.5 py-2">
+                <Btn
+                  size="sm"
+                  onClick={() => {
+                    const tr = cutMenuClip.transitionIn ?? { type: 'shake' as const, duration: 0.5 };
+                    const n = applyTransition(tr.type, tr.duration, true);
+                    if (n) setCutMenu(null);
+                  }}
+                >
+                  Apply to all cuts
+                </Btn>
+                <Btn
+                  size="sm"
+                  variant="ghost"
+                  disabled={!cutMenuClip.transitionIn}
+                  onClick={() => {
+                    s().updateClip(cutMenuClip.id, { transitionIn: null });
+                    setCutMenu(null);
+                  }}
+                >
+                  Remove
+                </Btn>
+              </div>
             </div>
           </>
         )}

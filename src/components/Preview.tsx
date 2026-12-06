@@ -1,16 +1,18 @@
-import { Camera, ChevronFirst, ChevronLast, Grid3x3, Maximize, Pause, Play, RotateCw, StepBack, StepForward } from 'lucide-react';
+import { Camera, ChevronFirst, ChevronLast, Film, Grid3x3, Maximize, Pause, Play, RotateCw, StepBack, StepForward, Upload } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
 import { create } from 'zustand';
 import { saveFrameSnapshot } from '../lib/actions';
 import { collectLayers } from '../lib/anim';
 import { CANVAS_PRESETS } from '../lib/defaults';
 import { engine } from '../lib/engine';
+import { importFile } from '../lib/media';
+import { fetchOrGenerateSampleClip } from '../lib/sampleClip';
 import { clipValue, getState, projectDuration, useStore } from '../lib/store';
 import { attachDragDelta } from '../lib/tracking/resolve';
 import { useTrack } from '../lib/tracking/state';
 import { formatTime } from '../lib/util';
 import { TrackingOverlay } from './TrackingOverlay';
-import { Color, cx, IconBtn, Segmented, Slider } from './ui';
+import { Btn, Color, cx, IconBtn, Segmented, Slider } from './ui';
 
 type GuideMode = 'none' | 'grid' | 'safe';
 const usePreviewUi = create<{ guide: GuideMode }>(() => ({ guide: 'none' }));
@@ -185,13 +187,29 @@ function Overlay({ k }: { k: number }) {
   );
 }
 
-export function Preview() {
+export function Preview({ onImport }: { onImport?: () => void } = {}) {
   const wrap = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const pw = useStore((s) => s.project.width);
   const ph = useStore((s) => s.project.height);
   const empty = useStore((s) => s.project.clips.length === 0);
+  const compareOriginal = useStore((s) => s.compareOriginal);
   const [size, setSize] = useState({ w: 0, h: 0 });
+  const [loadingSample, setLoadingSample] = useState(false);
+
+  const loadSample = async () => {
+    if (loadingSample) return;
+    setLoadingSample(true);
+    try {
+      const file = await fetchOrGenerateSampleClip();
+      const asset = await importFile(file);
+      if (asset) getState().addClipFromAsset(asset.id);
+    } catch {
+      getState().toast('Could not generate sample clip in this browser', 'error');
+    } finally {
+      setLoadingSample(false);
+    }
+  };
 
   useLayoutEffect(() => {
     const el = wrap.current;
@@ -227,10 +245,32 @@ export function Preview() {
         <canvas ref={canvas} className="block h-full w-full bg-black" />
         <Overlay k={size.w / pw} />
         <TrackingOverlay k={size.w / pw} />
+        {compareOriginal && !empty && (
+          <div className="pointer-events-none absolute left-2.5 top-2.5 rounded-md border border-white/15 bg-black/70 px-2 py-0.5 text-[10.5px] font-medium uppercase tracking-wider text-fg">
+            Original
+          </div>
+        )}
         {empty && (
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 text-center">
-            <span className="font-display text-[22px] tracking-tight text-fg/85">Offcut</span>
-            <span className="max-w-[80%] text-[11.5px] leading-snug text-muted">Import a clip to begin. Nothing is uploaded.</span>
+          <div className="pointer-events-auto absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-ink/55 p-4 text-center backdrop-blur-[2px]">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-line bg-raised text-accent">
+              <Film size={20} strokeWidth={1.75} />
+            </div>
+            <div className="space-y-1">
+              <h2 className="font-display text-[17px] font-semibold tracking-tight text-fg">Start your edit</h2>
+              <p className="mx-auto max-w-[230px] text-[11.5px] leading-relaxed text-muted">
+                Import video, audio or photos — edited locally with zero uploads.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+              {onImport && (
+                <Btn variant="primary" size="md" onClick={onImport}>
+                  <Upload size={14} /> Import Media
+                </Btn>
+              )}
+              <Btn size="md" disabled={loadingSample} onClick={() => void loadSample()}>
+                {loadingSample ? 'Preparing…' : 'Try Sample'}
+              </Btn>
+            </div>
           </div>
         )}
         {engine.error && <div className="absolute inset-0 flex items-center justify-center bg-black/80 p-4 text-center text-[12px] text-danger">{engine.error}</div>}

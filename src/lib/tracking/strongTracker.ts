@@ -76,6 +76,8 @@ export class StrongEdgeTracker {
   private relockFails = 0;
   private lastRelock: { x: number; y: number; frame: number } | null = null;
   private cand: { x: number; y: number; frame: number } | null = null;
+  private edgePending = false;
+  private lastQuad: number[] | null = null;
   private sigTmp = new Float32Array(SIG_BINS);
   private depthTmp = new Float32Array(DEPTH_LEN);
   private cropGray = new Float32Array(0);
@@ -107,6 +109,8 @@ export class StrongEdgeTracker {
     this.nanoLock = false;
     this.lastRelock = null;
     this.cand = null;
+    this.edgePending = false;
+    this.lastQuad = Array.from(quad);
     if (this.nano) {
       try {
         const e2 = await this.nano.init(f, quad);
@@ -296,8 +300,77 @@ export class StrongEdgeTracker {
     return rectQuad(rx, ry, size, size, 0);
   }
 
+  /** Adopt a trusted quad from NanoTracker, seeding edge dots now or lazily once gradients recover from blur. */
+  private adoptNanoQuad(f: TrackerFrame, quad: number[], conf: number): StepOut {
+    const err = this.edge.init(f, quad, true);
+    this.edgePending = !!err;
+    this.lastQuad = quad.slice();
+    return {
+      quad: this.lastQuad,
+      roi: this.lastQuad.slice(),
+      conf: Math.min(1, conf),
+      state: 0,
+      lost: false,
+      points: err ? null : this.edge.initialPoints(),
+    };
+  }
+
   async step(f: TrackerFrame): Promise<StepOut> {
     this.frameNo++;
+
+    // Fast neural-lead mode: when Edge lost Canny gradients under heavy blur or recovery, let NanoTracker lead
+    // instead of wasting time running a doomed EdgeTracker crop+solve every blurred frame, and re-seed Edge lazily.
+    if (this.edgePending && this.nano) {
+      let o: StepOut | null = null;
+      try {
+        o = await this.nano.step(f);
+      } catch {
+        this.nano = null;
+        this.edgePending = false;
+      }
+      if (o && o.state === 0) {
+        const ox = quadCx(o.quad);
+        const oy = quadCy(o.quad);
+        const pen = this.ledger.penalty(ox, oy, this.frameNo);
+        const look = this.appearanceAt(f, o.quad);
+        if (pen < 0.65 && (look >= 0.24 || o.conf >= 0.52)) {
+          if (this.nanoLock) {
+            this.nanoVx = this.nanoVx * 0.45 + (ox - this.nanoX) * 0.55;
+            this.nanoVy = this.nanoVy * 0.45 + (oy - this.nanoY) * 0.55;
+          }
+          this.nanoX = ox;
+          this.nanoY = oy;
+          this.nanoLock = true;
+          this.vx = this.vx * 0.45 + (ox - this.lastX) * 0.55;
+          this.vy = this.vy * 0.45 + (oy - this.lastY) * 0.55;
+          this.lastX = ox;
+          this.lastY = oy;
+          this.lockFrames++;
+          this.weakLook = 0;
+          if (this.distrust > 0) this.distrust--;
+
+          if (
+            (this.frameNo % 2 === 0 || o.conf >= 0.74) &&
+            o.conf >= 0.62 &&
+            this.nano &&
+            this.nano.currentBlur < 0.28 &&
+            !this.edge.init(f, o.quad, true)
+          ) {
+            this.edgePending = false;
+            this.edge.hint(this.vx, this.vy);
+            this.lastQuad = o.quad.slice();
+            return { quad: this.lastQuad, roi: this.lastQuad.slice(), conf: Math.min(1, o.conf), state: 0, lost: false, points: this.edge.initialPoints() };
+          }
+          this.lastQuad = o.quad.slice();
+          return { quad: this.lastQuad, roi: this.lastQuad.slice(), conf: Math.min(1, o.conf), state: 0, lost: false, points: null };
+        }
+      }
+      this.nanoLock = !!(o && o.state === 0);
+      this.lockFrames = 0;
+      const q = this.lastQuad ?? rectQuad(this.lastX, this.lastY, this.refSize, this.refSize, 0);
+      return { quad: q.slice(), roi: q.slice(), conf: 0, state: 1, lost: false, points: null };
+    }
+
     // tell the dots which way the target is moving so their crop and warm start follow fast motion
     if (this.nanoLock && Math.hypot(this.nanoVx - this.vx, this.nanoVy - this.vy) > 4) {
       this.edge.hint(this.nanoVx, this.nanoVy);
@@ -305,7 +378,7 @@ export class StrongEdgeTracker {
       this.edge.hint(this.vx, this.vy);
     }
 
-    const e = this.edge.step(f);
+    const e = this.edge.step(f, this.nano ? { skipTemplateRescue: true } : undefined);
     const ex = quadCx(e.quad);
     const ey = quadCy(e.quad);
     const esz = quadSize(e.quad);
@@ -316,7 +389,7 @@ export class StrongEdgeTracker {
     const locked = e.state === 0 && !e.lost && this.distrust === 0;
 
     // Consult the object tracker immediately whenever edges face fast motion, blur, shake, disagreement,
-    // low confidence, or loss; on rock-solid calm frames, keep it warm with syncExternal & check every 4th frame.
+    // low confidence, or loss; on rock-solid calm frames, keep it synced lazily and check every 4th frame.
     let o: StepOut | null = null;
     if (this.nano) {
       const needNano =
@@ -381,21 +454,21 @@ export class StrongEdgeTracker {
             (o.conf >= 0.56 && (nanoTrust >= edgeTrust - 0.04 || edgeNcc < 0.48 || appEdge < 0.36 || this.disagree >= 2)) ||
             (e.conf < 0.62 && o.conf >= 0.50)
           ) {
-            if (!this.edge.init(f, o.quad, true)) {
-              out = { ...e, quad: o.quad.slice(), roi: o.quad.slice(), conf: Math.min(1, Math.max(o.conf, nanoTrust)), state: 0, lost: false };
-              this.disagree = 0;
-              this.lockFrames = 0;
-              this.weakLook = 0;
-              usedEdgeField = false;
-            }
+            out = this.adoptNanoQuad(f, o.quad, Math.max(o.conf, nanoTrust));
+            if (this.nano && this.nano.currentBlur >= 0.28) this.edgePending = true;
+            this.disagree = 0;
+            this.lockFrames = 0;
+            this.weakLook = 0;
+            usedEdgeField = false;
           } else {
             out = { ...e, conf: e.conf * 0.85 };
           }
         } else {
           this.disagree = 0;
           this.nanoDisagree = 0;
-          if (o.conf >= 0.72 && e.conf < 0.58 && !this.edge.init(f, o.quad, true)) {
-            out = { ...e, quad: o.quad.slice(), roi: o.quad.slice(), conf: Math.min(1, o.conf * 0.94), state: 0, lost: false };
+          if (o.conf >= 0.72 && e.conf < 0.58) {
+            out = this.adoptNanoQuad(f, o.quad, o.conf * 0.94);
+            if (this.nano && this.nano.currentBlur >= 0.28) this.edgePending = true;
             this.lockFrames = 0;
             this.weakLook = 0;
             usedEdgeField = false;
@@ -421,6 +494,7 @@ export class StrongEdgeTracker {
           this.nanoDisagree = 0;
           this.distrust = 4;
           this.lockFrames = 0;
+          if (this.nano?.isSearching) this.edgePending = true;
           return { ...e, state: 1, lost: false, conf: 0 };
         }
         out = { ...e, conf: e.conf * 0.88 };
@@ -439,6 +513,7 @@ export class StrongEdgeTracker {
           this.weakLook = 0;
           this.distrust = 6;
           this.lockFrames = 0;
+          if (this.nano?.isSearching) this.edgePending = true;
           return { ...e, state: 1, lost: false, conf: 0 };
         }
       }
@@ -450,6 +525,7 @@ export class StrongEdgeTracker {
       this.vy = this.vy * 0.45 + (ncy - this.lastY) * 0.55;
       this.lastX = ncx;
       this.lastY = ncy;
+      this.lastQuad = q.slice();
       if (this.relockFails > 0 && this.lockFrames > 30) this.relockFails = 0;
       return out;
     }
@@ -470,13 +546,19 @@ export class StrongEdgeTracker {
     if (o && o.state === 0 && o.conf >= 0.5) {
       const ox = quadCx(o.quad);
       const oy = quadCy(o.quad);
+      const osz = quadSize(o.quad);
       const pen = this.ledger.penalty(ox, oy, this.frameNo);
       const app = this.appearanceAt(f, o.quad);
-      const structOk = !this.memTplOk || (() => {
-        const p = this.patchAt(f, o.quad);
-        return p ? correlate(p, this.memTpl) >= 0.28 : false;
-      })();
-      if (pen < 0.65 && structOk && (app >= 0.32 || o.conf >= 0.76)) {
+      const structOk =
+        !this.memTplOk ||
+        (() => {
+          const p = this.patchAt(f, o.quad);
+          if (p && correlate(p, this.memTpl) >= 0.28) return true;
+          return (this.nano?.currentBlur ?? 0) > 0.22
+            ? (this.nano?.blurAnchorSimAt(f, ox, oy, osz, osz, ox - this.lastX, oy - this.lastY) ?? 0) >= 0.22
+            : false;
+        })();
+      if (pen < 0.65 && structOk && (app >= 0.30 || o.conf >= 0.76)) {
         found = o.quad;
         byObject = true;
       }
@@ -485,20 +567,34 @@ export class StrongEdgeTracker {
       found = await this.reacquire(f);
     }
 
-    if (found && !this.edge.init(f, found, true)) {
-      const fx = quadCx(found);
-      const fy = quadCy(found);
-      if (this.nano && !byObject) this.nano.relocate(f, fx, fy, quadSize(found), quadSize(found));
-      this.lastX = this.nanoX = fx;
-      this.lastY = this.nanoY = fy;
-      this.vx = this.vy = this.nanoVx = this.nanoVy = 0;
-      this.nanoLock = false;
-      this.distrust = 0;
-      this.lastRelock = { x: fx, y: fy, frame: this.frameNo };
-      this.learn(f, found, 0.25);
-      return { quad: found.slice(), roi: found.slice(), conf: 0.5, state: 0, lost: false, points: this.edge.initialPoints() };
+    if (found) {
+      const blurNow = byObject ? (this.nano?.currentBlur ?? 0) : 0;
+      const initErr = blurNow >= 0.28 ? 'low-detail' : this.edge.init(f, found, true);
+      if (!initErr || byObject) {
+        const fx = quadCx(found);
+        const fy = quadCy(found);
+        if (this.nano && !byObject) this.nano.relocate(f, fx, fy, quadSize(found), quadSize(found));
+        this.lastX = this.nanoX = fx;
+        this.lastY = this.nanoY = fy;
+        this.vx = this.vy = this.nanoVx = this.nanoVy = 0;
+        this.nanoLock = byObject;
+        this.distrust = 0;
+        this.edgePending = !!initErr;
+        this.lastRelock = { x: fx, y: fy, frame: this.frameNo };
+        this.learn(f, found, 0.25);
+        this.lastQuad = found.slice();
+        return {
+          quad: this.lastQuad,
+          roi: this.lastQuad.slice(),
+          conf: byObject ? Math.max(0.5, o?.conf ?? 0.5) : 0.5,
+          state: 0,
+          lost: false,
+          points: initErr ? null : this.edge.initialPoints(),
+        };
+      }
     }
 
+    if (this.nano?.isSearching) this.edgePending = true;
     // keep looking: never end the track just because the target is temporarily away
     return { ...e, state: 1, lost: false, conf: 0 };
   }

@@ -12,10 +12,12 @@ export function OverlayPanel({
   onImportOverlay,
   onOpenPanel,
   onDone,
+  embedded,
 }: {
   onImportOverlay: () => void;
   onOpenPanel: (p: Exclude<PanelId, null>) => void;
   onDone?: () => void;
+  embedded?: boolean;
 }) {
   const assets = useStore((s) => s.project.assets.filter((a) => a.kind !== 'audio'));
   const tick = useStore((s) => s.mediaTick);
@@ -30,15 +32,17 @@ export function OverlayPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PanelHeader
-        title="Overlay"
-        sub="Layer another video, image or text over your main clip."
-        right={
-          <Btn variant="primary" size="sm" onClick={onImportOverlay}>
-            <Upload size={13} /> Add Media
-          </Btn>
-        }
-      />
+      {!embedded && (
+        <PanelHeader
+          title="Overlay"
+          sub="Layer another video, image or text over your main clip."
+          right={
+            <Btn variant="primary" size="sm" onClick={onImportOverlay}>
+              <Upload size={13} /> Add Media
+            </Btn>
+          }
+        />
+      )}
       <div className="mb-2.5 grid shrink-0 grid-cols-3 gap-1.5 px-3">
         <button
           type="button"

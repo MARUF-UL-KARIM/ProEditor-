@@ -1,4 +1,4 @@
-import { CloudOff, Download, FilePlus2, FolderOpen, HardDriveDownload, Keyboard, Lock, MoreHorizontal, Redo2, Save, ShieldCheck, Undo2, X } from 'lucide-react';
+import { CloudOff, Code2, Download, FilePlus2, FolderOpen, HardDriveDownload, Keyboard, Lock, MoreHorizontal, Redo2, Save, ShieldCheck, Undo2, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { restoreMedia } from '../lib/media';
 import { sanitizeProject } from '../lib/persist';
@@ -85,6 +85,9 @@ if (typeof window !== 'undefined') {
 
 export function TopBar({ compact }: { compact: boolean }) {
   const name = useStore((s) => s.project.name);
+  const width = useStore((s) => s.project.width);
+  const height = useStore((s) => s.project.height);
+  const fps = useStore((s) => s.project.fps);
   const canUndo = useStore((s) => s.past.length > 0);
   const canRedo = useStore((s) => s.future.length > 0);
   const job = useStore((s) => s.jobs[0]);
@@ -109,15 +112,16 @@ export function TopBar({ compact }: { compact: boolean }) {
   const item = 'flex w-full items-center gap-2.5 px-3 py-2 text-left text-[12.5px] hover:bg-hover';
   return (
     <header className="relative z-40 flex h-12 shrink-0 items-center gap-2 border-b border-line bg-panel px-2.5">
-      <div className="flex items-center gap-2 pr-1">
+      <div className="flex min-w-0 items-center gap-2 pr-1">
         <Logo />
-        {!compact && <span className="font-display text-[15px] tracking-tight">Offcut</span>}
+        {!compact && <span className="font-display text-[14.5px] font-semibold tracking-tight">Offcut</span>}
+        <span className="h-4 w-px bg-line/80" aria-hidden />
       </div>
       <input
         value={name}
         aria-label="Project name"
         onChange={(e) => getState().patchProject({ name: e.target.value })}
-        className={cx('h-8 min-w-0 rounded-lg border border-transparent bg-transparent px-2 text-[13px] text-fg hover:border-line focus:border-accent focus:outline-none', compact ? 'w-28 flex-1' : 'w-52')}
+        className={cx('h-8 min-w-0 rounded-lg border border-transparent bg-transparent px-2 text-[13px] font-medium text-fg hover:border-line focus:border-accent focus:outline-none', compact ? 'w-28 flex-1' : 'w-48')}
       />
       <div className="flex min-w-0 flex-1 items-center justify-center">
         {job ? (
@@ -130,10 +134,20 @@ export function TopBar({ compact }: { compact: boolean }) {
           </div>
         ) : (
           !compact && (
-            <button type="button" onClick={() => setModal('about')} className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-[11px] text-muted hover:border-line-strong hover:text-fg">
-              <Lock size={11} className="text-ok" />
-              {online ? 'On-device · autosaved locally' : 'Offline · everything still works'}
-            </button>
+            <div className="flex items-center gap-3 whitespace-nowrap text-[11px] text-faint">
+              <span className="font-mono tabular-nums text-muted">
+                {width}×{height} · {fps} fps
+              </span>
+              <span className="h-3 w-px bg-line" aria-hidden />
+              <button
+                type="button"
+                onClick={() => setModal('about')}
+                className="flex items-center gap-1.5 text-muted transition-colors hover:text-fg"
+              >
+                <Lock size={11} className="text-ok" />
+                {online ? 'Local · Autosaved' : 'Offline · Ready'}
+              </button>
+            </div>
           )
         )}
       </div>
@@ -167,6 +181,9 @@ export function TopBar({ compact }: { compact: boolean }) {
                 <FolderOpen size={14} className="text-muted" /> Open project file…
               </button>
               <div className="my-1 h-px bg-line" />
+              <button type="button" className={item} onClick={() => getState().setPanel('script')}>
+                <Code2 size={14} className="text-muted" /> Automation script…
+              </button>
               <button type="button" className={item} onClick={() => setModal('keys')}>
                 <Keyboard size={14} className="text-muted" /> Keyboard shortcuts
               </button>

@@ -35,6 +35,26 @@ export interface Filters {
   highlights: number;
   shadows: number;
   vibrance: number;
+  brilliance?: number;
+  clarity?: number;
+  blacks?: number;
+  whites?: number;
+  halation?: number;
+}
+
+export interface LookTone {
+  shadowTint?: [number, number, number];
+  highlightTint?: [number, number, number];
+  midTint?: [number, number, number];
+  fadeColor?: [number, number, number];
+  sCurve?: number;
+  tealOrange?: number;
+  monoStrength?: number;
+  bwMix?: [number, number, number];
+  goldPop?: number;
+  greenShift?: number;
+  warmGlow?: number;
+  coolTint?: number;
 }
 
 export interface Chroma {
@@ -66,16 +86,25 @@ export interface ShapeMask {
 
 export type VideoEffectType =
   | 'none'
+  | 'glow'
+  | 'shake'
+  | 'shakeH'
+  | 'shakeV'
+  | 'shakeHard'
+  | 'shakeSlow'
+  | 'flash'
+  | 'strobe'
+  | 'zoomPulse'
   | 'glitch'
+  | 'chromatic'
   | 'vhs'
+  | 'retroCam'
+  | 'edgeGlow'
+  | 'blurPulse'
   | 'pixelate'
   | 'mirror2'
   | 'mirror4'
   | 'kaleido'
-  | 'edgeGlow'
-  | 'shake'
-  | 'flash'
-  | 'zoomPulse'
   | 'halftone'
   | 'fisheye';
 
@@ -83,6 +112,10 @@ export interface VideoEffect {
   type: VideoEffectType;
   intensity: number;
   speed: number;
+  scattering?: number;
+  threshold?: number;
+  glowColor?: string;
+  preserveAlpha?: boolean;
 }
 
 export interface ClipBorder {
@@ -103,6 +136,24 @@ export type SpeedRampPreset = 'none' | 'montage' | 'hero' | 'bullet' | 'jumpCut'
 
 export type TransitionType =
   | 'crossfade'
+  | 'shake'
+  | 'shakeH'
+  | 'shakeV'
+  | 'camShake'
+  | 'flashShake'
+  | 'zoomShake'
+  | 'rotateShake'
+  | 'glitchShake'
+  | 'pullIn'
+  | 'pullOut'
+  | 'whipLeft'
+  | 'whipRight'
+  | 'flash'
+  | 'blur'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'spin'
+  | 'rotateIn'
   | 'dipBlack'
   | 'dipWhite'
   | 'slideLeft'
@@ -112,19 +163,31 @@ export type TransitionType =
   | 'wipeLeft'
   | 'wipeRight'
   | 'wipeUp'
-  | 'wipeDown'
-  | 'zoomIn'
-  | 'zoomOut'
-  | 'blur'
-  | 'spin';
+  | 'wipeDown';
 
 export interface Transition {
   type: TransitionType;
   duration: number;
 }
 
-export type ClipAnim = 'none' | 'fade' | 'pop' | 'slideUp' | 'slideDown' | 'slideLeft' | 'slideRight' | 'zoom' | 'spin' | 'blur' | 'bounce' | 'typewriter';
-export type LoopAnim = 'none' | 'pulse' | 'float' | 'spin' | 'shake' | 'blink' | 'swing';
+export type ClipAnim =
+  | 'none'
+  | 'fade'
+  | 'pop'
+  | 'bounce'
+  | 'shakeIn'
+  | 'swing'
+  | 'flip'
+  | 'slideUp'
+  | 'slideDown'
+  | 'slideLeft'
+  | 'slideRight'
+  | 'wipeRight'
+  | 'zoom'
+  | 'spin'
+  | 'blur'
+  | 'typewriter';
+export type LoopAnim = 'none' | 'pulse' | 'float' | 'swing' | 'wobble' | 'spin' | 'shake' | 'shakeV' | 'shakeH' | 'glitch' | 'blink';
 export type BlendMode = 'normal' | 'screen' | 'multiply' | 'add' | 'overlay' | 'darken' | 'lighten' | 'softLight' | 'difference' | 'exclusion';
 
 export interface Word {
@@ -188,6 +251,7 @@ export interface Clip {
   blend: BlendMode;
   filters: Filters;
   look: string;
+  lookIntensity?: number;
   chroma: Chroma;
   shapeMask?: ShapeMask;
   effect?: VideoEffect;
@@ -373,4 +437,4 @@ export interface Project {
   assets: Asset[];
 }
 
-export type PanelId = 'media' | 'overlay' | 'text' | 'captions' | 'voice' | 'looks' | 'effects' | 'stickers' | 'transitions' | 'script' | 'tracking' | 'inspector' | null;
+export type PanelId = 'media' | 'overlay' | 'text' | 'captions' | 'voice' | 'beats' | 'looks' | 'effects' | 'stickers' | 'transitions' | 'script' | 'tracking' | 'inspector' | null;

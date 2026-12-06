@@ -17,6 +17,8 @@ export interface BgOptions {
   angle?: number;
 }
 
+import type { ResolvedGrade } from './defaults';
+
 export interface DrawItem {
   key: string;
   source: TexImageSource | null;
@@ -34,6 +36,7 @@ export interface DrawItem {
   flipV?: boolean;
   crop?: CropRect;
   filters: Filters;
+  grade?: ResolvedGrade;
   blurAdd: number;
   chroma: Chroma;
   mask: MaskData | null;
@@ -64,6 +67,15 @@ const EFFECT_IDX: Record<VideoEffectType, number> = {
   zoomPulse: 10,
   halftone: 11,
   fisheye: 12,
+  shakeH: 13,
+  shakeV: 14,
+  shakeHard: 15,
+  shakeSlow: 16,
+  chromatic: 17,
+  strobe: 18,
+  retroCam: 19,
+  blurPulse: 20,
+  glow: 21,
 };
 
 const ADV_BLEND_IDX: Partial<Record<BlendMode, number>> = {
@@ -112,6 +124,10 @@ uniform vec2 uCanvas;
 uniform vec2 uBlur;
 uniform float uOpacity, uSharpen, uBrightness, uContrast, uSaturation, uTemp, uTint, uHue, uFadeLook, uVignette, uGrain, uSplit, uRadius, uTime;
 uniform vec4 uGrade; // exposure, highlights, shadows, vibrance
+uniform vec4 uGrade2; // brilliance, clarity, blacks, whites
+uniform vec4 uTone1; // sCurve, tealOrange, monoStrength, halation
+uniform vec4 uTone2; // goldPop, greenShift, warmGlow, coolTint
+uniform vec3 uShadowTint, uHighTint, uMidTint, uFadeColor, uBwMix;
 uniform int uUseMask;
 uniform int uSpecial; // 0 normal, 1 adjustment, 2 gradient bg, 3 drop shadow
 uniform int uBlendMode; // 0 HW, 1 overlay, 2 darken, 3 lighten, 4 softLight, 5 diff, 6 excl
@@ -120,6 +136,8 @@ uniform vec2 uChromaP;
 uniform vec4 uWipe;
 uniform vec4 uFade;
 uniform vec3 uEffect; // type, intensity, speed
+uniform vec4 uGlowParams; // scattering (0..1), threshold (0..1), preserveAlpha (0|1), 0
+uniform vec3 uGlowColor; // rgb tint
 uniform vec4 uMaskGeo; // x, y, w, h
 uniform vec4 uMaskOpt; // shape, rot, feather, radius
 uniform float uMaskInv;
@@ -189,6 +207,37 @@ vec2 effectUv(vec2 uv) {
     vec2 fu = r > 0.0001 ? 0.5 + d * (nr / r) : uv;
     return clamp(fu, 0.0, 1.0);
   }
+  if (et == 13) {
+    float jx = sin(uTime * 34.0 * spd) * 0.036 * ei;
+    vec2 zu = (uv - 0.5) * (1.0 - 0.08 * ei) + 0.5 + vec2(jx, 0.0);
+    return clamp(zu, 0.0, 1.0);
+  }
+  if (et == 14) {
+    float jy = sin(uTime * 34.0 * spd) * 0.036 * ei;
+    vec2 zu = (uv - 0.5) * (1.0 - 0.08 * ei) + 0.5 + vec2(0.0, jy);
+    return clamp(zu, 0.0, 1.0);
+  }
+  if (et == 15) {
+    float tB = floor(uTime * 32.0 * spd);
+    float jx = (hash(vec2(tB, 1.7)) - 0.5) * 0.09 * ei;
+    float jy = (hash(vec2(tB, 4.3)) - 0.5) * 0.075 * ei;
+    float a = (hash(vec2(tB, 9.1)) - 0.5) * 0.09 * ei;
+    float cs = cos(a), sn = sin(a);
+    vec2 d = (uv - 0.5) * (1.0 - 0.14 * ei);
+    vec2 r = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs) + 0.5 + vec2(jx, jy);
+    return clamp(r, 0.0, 1.0);
+  }
+  if (et == 16) {
+    float jx = (sin(uTime * 3.8 * spd) * 0.65 + cos(uTime * 6.3 * spd) * 0.35) * 0.022 * ei;
+    float jy = (cos(uTime * 4.4 * spd) * 0.65 + sin(uTime * 7.1 * spd) * 0.35) * 0.018 * ei;
+    vec2 zu = (uv - 0.5) * (1.0 - 0.06 * ei) + 0.5 + vec2(jx, jy);
+    return clamp(zu, 0.0, 1.0);
+  }
+  if (et == 19) {
+    float jx = sin(uTime * 7.0 * spd) * 0.004 * ei;
+    float jy = cos(uTime * 5.0 * spd) * 0.004 * ei;
+    return clamp(uv + vec2(jx, jy), 0.0, 1.0);
+  }
   return uv;
 }
 
@@ -214,17 +263,65 @@ vec4 fetch(vec2 rawUv) {
     return acc / 24.0;
   }
   vec4 c = sampleSrc(uv);
-  float split = uSplit + (et == 1 ? 0.015 * ei * (0.5 + 0.5 * sin(uTime * 31.0 * spd)) : (et == 2 ? 0.006 * ei : 0.0));
+  if (et == 20 && ei > 0.001) {
+    float bp = pow(0.5 + 0.5 * sin(uTime * 8.0 * spd), 2.0) * 0.014 * ei;
+    if (bp > 0.0005) {
+      vec4 bAcc = c;
+      bAcc += sampleSrc(clamp(uv + vec2(bp, 0.0), 0.0, 1.0));
+      bAcc += sampleSrc(clamp(uv - vec2(bp, 0.0), 0.0, 1.0));
+      bAcc += sampleSrc(clamp(uv + vec2(0.0, bp), 0.0, 1.0));
+      bAcc += sampleSrc(clamp(uv - vec2(0.0, bp), 0.0, 1.0));
+      bAcc += sampleSrc(clamp(uv + vec2(bp * 0.7, bp * 0.7), 0.0, 1.0));
+      bAcc += sampleSrc(clamp(uv - vec2(bp * 0.7, bp * 0.7), 0.0, 1.0));
+      bAcc += sampleSrc(clamp(uv + vec2(bp * 0.7, -bp * 0.7), 0.0, 1.0));
+      bAcc += sampleSrc(clamp(uv - vec2(bp * 0.7, -bp * 0.7), 0.0, 1.0));
+      c = bAcc / 9.0;
+    }
+  }
+  float split = uSplit
+    + (et == 1 ? 0.015 * ei * (0.5 + 0.5 * sin(uTime * 31.0 * spd))
+    : (et == 2 ? 0.006 * ei
+    : (et == 15 ? 0.012 * ei
+    : (et == 17 ? (0.014 + 0.012 * sin(uTime * 11.0 * spd)) * ei
+    : (et == 19 ? 0.007 * ei : 0.0)))));
   if (split > 0.0001) {
     vec2 d = vec2(split, 0.0);
     c.r = sampleSrc(clamp(uv + d, 0.0, 1.0)).r;
     c.b = sampleSrc(clamp(uv - d, 0.0, 1.0)).b;
   }
-  if (uSharpen > 0.001) {
+  if (uSharpen > 0.001 || abs(uGrade2.y) > 0.001 || uTone1.w > 0.001) {
     vec2 tx = uSpecial == 1 ? 1.0 / max(vec2(1.0), uCanvas) : uTexel;
-    vec3 n = sampleSrc(uv + vec2(tx.x, 0.0)).rgb + sampleSrc(uv - vec2(tx.x, 0.0)).rgb
-           + sampleSrc(uv + vec2(0.0, tx.y)).rgb + sampleSrc(uv - vec2(0.0, tx.y)).rgb;
-    c.rgb += (c.rgb - n * 0.25) * uSharpen;
+    if (uSharpen > 0.001) {
+      vec3 n = sampleSrc(clamp(uv + vec2(tx.x, 0.0), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(tx.x, 0.0), 0.0, 1.0)).rgb
+             + sampleSrc(clamp(uv + vec2(0.0, tx.y), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(0.0, tx.y), 0.0, 1.0)).rgb;
+      c.rgb += (c.rgb - n * 0.25) * uSharpen;
+    }
+    if (abs(uGrade2.y) > 0.001) {
+      vec2 r1 = tx * 3.0;
+      vec2 r2 = tx * 9.5;
+      vec3 b1 = (sampleSrc(clamp(uv + vec2(r1.x, 0.0), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(r1.x, 0.0), 0.0, 1.0)).rgb
+               + sampleSrc(clamp(uv + vec2(0.0, r1.y), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(0.0, r1.y), 0.0, 1.0)).rgb) * 0.25;
+      vec3 b2 = (sampleSrc(clamp(uv + vec2(r2.x, r2.y), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(r2.x, r2.y), 0.0, 1.0)).rgb
+               + sampleSrc(clamp(uv + vec2(r2.x, -r2.y), 0.0, 1.0)).rgb + sampleSrc(clamp(uv + vec2(-r2.x, r2.y), 0.0, 1.0)).rgb) * 0.25;
+      vec3 localAvg = b1 * 0.38 + b2 * 0.62;
+      float lumC = dot(clamp(c.rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+      float midW = 4.0 * lumC * (1.0 - lumC);
+      c.rgb += (c.rgb - localAvg) * (uGrade2.y * 0.85 * (0.35 + 0.65 * midW));
+    }
+    if (uTone1.w > 0.001) {
+      vec2 g1 = tx * 5.0;
+      vec2 g2 = tx * 13.0;
+      vec2 g3 = tx * 24.0;
+      vec3 h1 = (sampleSrc(clamp(uv + vec2(g1.x, 0.0), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(g1.x, 0.0), 0.0, 1.0)).rgb
+               + sampleSrc(clamp(uv + vec2(0.0, g1.y), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(0.0, g1.y), 0.0, 1.0)).rgb) * 0.25;
+      vec3 h2 = (sampleSrc(clamp(uv + vec2(g2.x, g2.y), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(g2.x, g2.y), 0.0, 1.0)).rgb
+               + sampleSrc(clamp(uv + vec2(g2.x, -g2.y), 0.0, 1.0)).rgb + sampleSrc(clamp(uv + vec2(-g2.x, g2.y), 0.0, 1.0)).rgb) * 0.25;
+      vec3 h3 = (sampleSrc(clamp(uv + vec2(g3.x, 0.0), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(g3.x, 0.0), 0.0, 1.0)).rgb
+               + sampleSrc(clamp(uv + vec2(0.0, g3.y), 0.0, 1.0)).rgb + sampleSrc(clamp(uv - vec2(0.0, g3.y), 0.0, 1.0)).rgb) * 0.25;
+      vec3 glowCol = h1 * 0.45 + h2 * 0.35 + h3 * 0.20;
+      float bloom = smoothstep(0.42, 0.98, dot(glowCol, vec3(0.299, 0.587, 0.114)));
+      c.rgb += glowCol * bloom * uTone1.w * 0.52 * vec3(1.06, 0.99, 0.92);
+    }
   }
   if (et == 7 && ei > 0.001) {
     vec2 tx = (uSpecial == 1 ? 1.0 / max(vec2(1.0), uCanvas) : uTexel) * 1.5;
@@ -241,12 +338,60 @@ vec4 fetch(vec2 rawUv) {
   } else if (et == 9 && ei > 0.001) {
     float fl = pow(0.5 + 0.5 * sin(uTime * 14.0 * spd), 5.0) * ei * 0.85;
     c.rgb += vec3(fl);
+  } else if (et == 18 && ei > 0.001) {
+    float st = step(0.55, fract(uTime * 9.0 * spd)) * ei * 0.75;
+    c.rgb = mix(c.rgb, vec3(1.0), st);
+  } else if (et == 19 && ei > 0.001) {
+    float vig = 1.0 - smoothstep(0.32, 0.82, length(uv - 0.5)) * 0.55 * ei;
+    float gr = (hash(uv * uSize + fract(uTime) * 211.3) - 0.5) * 0.16 * ei;
+    c.rgb = c.rgb * vig + vec3(gr * 1.04, gr * 0.98, gr * 0.9) + vec3(0.03 * ei, 0.02 * ei, 0.0);
   } else if (et == 11 && ei > 0.001) {
     float freq = mix(110.0, 36.0, ei);
     vec2 cell = fract(uv * vec2(freq, freq * (uSize.y / max(1.0, uSize.x)))) - 0.5;
     float lum = dot(c.rgb, vec3(0.299, 0.587, 0.114));
     float dotM = step(length(cell), sqrt(lum) * 0.62);
     c.rgb = mix(c.rgb, c.rgb * dotM * 1.25, ei);
+  } else if (et == 21 && ei > 0.001) {
+    // Node Video Editor exact Glow: soft-knee Threshold + Fibonacci Gaussian Scattering + Tint + HDR Screen/Add
+    float scat = clamp(uGlowParams.x, 0.0, 1.0);
+    float thresh = clamp(uGlowParams.y, 0.0, 0.98);
+    float softBlend = uGlowParams.z;
+    float minDim = max(1.0, min(uSize.x, uSize.y));
+    float maxRad = mix(0.015, 0.145, scat * scat * 0.45 + scat * 0.55);
+    vec2 radScale = vec2(minDim / max(1.0, uSize.x), minDim / max(1.0, uSize.y));
+    float knee = 0.14;
+    vec3 coreAcc = vec3(0.0);
+    vec3 wideAcc = vec3(0.0);
+    float coreW = 0.0;
+    float wideW = 0.0;
+    for (int i = 0; i < 24; i++) {
+      float fi = float(i);
+      float frac = (fi + 0.5) / 24.0;
+      float r = sqrt(frac);
+      float ang = fi * 2.39996323;
+      vec2 suv = clamp(uv + vec2(cos(ang), sin(ang)) * r * maxRad * radScale, 0.0, 1.0);
+      vec3 sc = sampleSrc(suv).rgb;
+      float slum = dot(sc, vec3(0.2126, 0.7152, 0.0722));
+      float rq = clamp(slum - thresh + knee, 0.0, 2.0 * knee);
+      rq = (rq * rq) / (4.0 * knee + 0.0001);
+      float contrib = max(rq, slum - thresh) / max(slum, 0.001);
+      vec3 extracted = sc * clamp(contrib, 0.0, 2.5);
+      float wInner = exp(-r * r * 5.2);
+      float wOuter = exp(-r * r * 1.45);
+      coreAcc += extracted * wInner;
+      wideAcc += extracted * wOuter;
+      coreW += wInner;
+      wideW += wOuter;
+    }
+    vec3 bloomRgb = (coreAcc / max(coreW, 0.001)) * 0.52 + (wideAcc / max(wideW, 0.001)) * 0.48;
+    float gLum = dot(bloomRgb, vec3(0.2126, 0.7152, 0.0722));
+    vec3 tinted = mix(bloomRgb * uGlowColor, uGlowColor * (gLum * 1.15), 0.42);
+    vec3 glowOut = tinted * (ei * 1.75);
+    if (softBlend > 0.5) {
+      c.rgb = 1.0 - (1.0 - clamp(c.rgb, 0.0, 1.0)) * exp(-glowOut);
+    } else {
+      c.rgb = clamp(c.rgb + glowOut, 0.0, 1.0);
+    }
   }
   return c;
 }
@@ -299,13 +444,67 @@ void main() {
     a *= smoothstep(0.32, 0.68, m);
   }
 
-  // Pro Color Grading + Look
-  if (abs(uGrade.x) > 0.001) rgb *= exp2(uGrade.x);
+  // Pro Color Grading + CapCut Selective Look Engine
+  if (abs(uGrade.x) > 0.001) {
+    rgb *= exp2(uGrade.x);
+    rgb = rgb / (1.0 + max(vec3(0.0), rgb - 0.85) * 0.22);
+  }
   rgb += uBrightness;
+  if (abs(uGrade2.x) > 0.001) {
+    float bl = dot(clamp(rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+    rgb += uGrade2.x * ((1.0 - bl) * 0.22 - bl * 0.07 + 0.04);
+    rgb = (rgb - 0.5) * (1.0 + uGrade2.x * 0.16) + 0.5;
+  }
   rgb = (rgb - 0.5) * (1.0 + uContrast) + 0.5;
+  if (abs(uTone1.x) > 0.001) {
+    vec3 cl = clamp(rgb, 0.0, 1.0);
+    vec3 sc = cl * cl * (3.0 - 2.0 * cl);
+    rgb += (sc - cl) * uTone1.x;
+  }
   float l = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-  if (abs(uGrade.z) > 0.001) rgb += uGrade.z * (1.0 - smoothstep(0.0, 0.55, l)) * (1.0 - rgb) * 0.45;
-  if (abs(uGrade.y) > 0.001) rgb += uGrade.y * smoothstep(0.45, 1.0, l) * 0.35;
+  if (abs(uGrade.z) > 0.001) rgb += uGrade.z * (1.0 - smoothstep(0.0, 0.58, l)) * (1.0 - clamp(rgb, 0.0, 1.0)) * 0.46;
+  if (abs(uGrade.y) > 0.001) rgb += uGrade.y * smoothstep(0.45, 1.0, l) * (0.2 + 0.8 * clamp(rgb, 0.0, 1.0)) * 0.36;
+  if (abs(uGrade2.z) > 0.001) rgb += uGrade2.z * 0.24 * (1.0 - smoothstep(0.0, 0.36, l));
+  if (abs(uGrade2.w) > 0.001) rgb += uGrade2.w * 0.22 * smoothstep(0.62, 1.0, l);
+
+  // Selective CapCut Tone Channels
+  if (uTone1.y > 0.001) {
+    float l0 = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float warmMask = clamp((rgb.r - rgb.b) * 1.85, 0.0, 1.0);
+    vec3 toTarget = mix(vec3(rgb.r * 0.76, rgb.g * 1.02 + 0.02, rgb.b * 1.12 + 0.05), vec3(rgb.r * 1.09 + 0.03, rgb.g * 1.01, rgb.b * 0.76), warmMask * smoothstep(0.14, 0.85, l0));
+    rgb = mix(rgb, toTarget, uTone1.y * 0.58);
+  }
+  if (uTone2.x > 0.001) {
+    // Black Gold: retain/enrich warm golds & skin while cooling non-gold tones to deep obsidian
+    float lG = dot(rgb, vec3(0.299, 0.587, 0.114));
+    float warmth = clamp((max(rgb.r, rgb.g * 0.92) - rgb.b) * 2.4, 0.0, 1.0);
+    float goldMask = smoothstep(0.15, 0.65, warmth) * smoothstep(0.08, 0.85, lG);
+    vec3 obsidian = vec3(lG * 0.86) + vec3(-0.01, 0.0, 0.015);
+    vec3 gold = vec3(rgb.r * 1.12 + 0.03, rgb.g * 1.03 + 0.01, rgb.b * 0.65);
+    rgb = mix(rgb, mix(obsidian, gold, goldMask), uTone2.x);
+  }
+  if (abs(uTone2.y) > 0.001) {
+    // Green Shift: negative -> autumn maple/amber, positive -> rich teal/emerald
+    float gDom = clamp((rgb.g - max(rgb.r, rgb.b)) * 3.4, 0.0, 1.0);
+    vec3 gTarget = uTone2.y < 0.0
+      ? vec3(rgb.r * 1.24 + rgb.g * 0.34, rgb.g * 0.76, rgb.b * 0.55)
+      : vec3(rgb.r * 0.68, rgb.g * 1.08, rgb.b * 1.14);
+    rgb = mix(rgb, gTarget, abs(uTone2.y) * gDom * 0.82);
+  }
+  if (uTone2.z > 0.001) {
+    // Warm Glow (Koi / Sakura / Sunkissed skin warmth)
+    float lW = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float skinMask = clamp((rgb.r - rgb.b) * 1.5, 0.0, 1.0) * smoothstep(0.15, 0.9, lW);
+    vec3 rose = vec3(rgb.r * 1.08 + 0.025, rgb.g * 1.01 + 0.005, rgb.b * 0.98 + 0.015);
+    rgb = mix(rgb, rose, uTone2.z * (0.35 + 0.65 * skinMask));
+  }
+  if (uTone2.w > 0.001) {
+    // Cool crisp highlight / shadow balance
+    vec3 coolC = vec3(rgb.r * 0.94, rgb.g * 0.99, rgb.b * 1.07 + 0.02);
+    rgb = mix(rgb, coolC, uTone2.w);
+  }
+
+  l = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
   rgb = mix(vec3(l), rgb, 1.0 + uSaturation);
   if (abs(uGrade.w) > 0.001) {
     float mx = max(rgb.r, max(rgb.g, rgb.b));
@@ -313,19 +512,42 @@ void main() {
     float sat = mx - mn;
     rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, 1.0 + uGrade.w * (1.0 - sat));
   }
-  rgb.r += uTemp * 0.14;
-  rgb.b -= uTemp * 0.14;
-  rgb.g -= uTint * 0.1;
-  rgb.r += uTint * 0.05;
-  rgb.b += uTint * 0.05;
+  if (uTone1.z > 0.001) {
+    float bw = dot(rgb, uBwMix);
+    rgb = mix(rgb, vec3(bw), clamp(uTone1.z, 0.0, 1.0));
+  }
+  {
+    float wbW = 0.25 + 0.75 * smoothstep(0.0, 0.5, clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+    rgb.r += uTemp * 0.14 * wbW;
+    rgb.b -= uTemp * 0.14 * wbW;
+    rgb.g -= uTint * 0.1 * wbW;
+    rgb.r += uTint * 0.05 * wbW;
+    rgb.b += uTint * 0.05 * wbW;
+  }
   if (abs(uHue) > 0.001) {
     float cs = cos(uHue), sn = sin(uHue);
     vec3 k = vec3(0.57735);
     rgb = rgb * cs + cross(k, rgb) * sn + k * dot(k, rgb) * (1.0 - cs);
   }
-  rgb = mix(rgb, rgb * 0.82 + 0.13, uFadeLook);
-  if (uVignette > 0.001) rgb *= 1.0 - uVignette * smoothstep(0.25, 0.85, distance(vPos, vec2(0.5)));
-  if (uGrain > 0.001) rgb += (hash(vPos * uSize + fract(uTime) * 311.7) - 0.5) * uGrain;
+  {
+    float lumT = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float shW = pow(1.0 - lumT, 1.6);
+    float hiW = pow(lumT, 1.6);
+    float mdW = 4.0 * lumT * (1.0 - lumT);
+    rgb += uShadowTint * shW + uMidTint * mdW + uHighTint * hiW;
+  }
+  rgb = mix(rgb, rgb * (1.0 - uFadeColor * 1.2) + uFadeColor, clamp(uFadeLook, 0.0, 1.0));
+  if (uVignette > 0.001) {
+    float asp = uSize.x / max(1.0, uSize.y);
+    vec2 vd = (vPos - 0.5) * vec2(asp > 1.0 ? 1.0 : asp, asp > 1.0 ? 1.0 / asp : 1.0);
+    rgb *= 1.0 - uVignette * smoothstep(0.24, 0.84, length(vd));
+  }
+  if (uGrain > 0.001) {
+    float lGr = clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float midG = 0.35 + 0.65 * (4.0 * lGr * (1.0 - lGr));
+    float gN = (hash(vPos * uSize + fract(uTime) * 311.7) - 0.5) * 0.7 + (hash(vPos * uSize * 0.5 + fract(uTime) * 173.3) - 0.5) * 0.3;
+    rgb += gN * uGrain * midG;
+  }
   rgb = clamp(rgb, 0.0, 1.0);
   rgb = mix(rgb, uFade.rgb, uFade.a);
 
@@ -418,9 +640,9 @@ export class Compositor {
   private backdropH = 0;
   ok = true;
 
-  constructor(canvas: HTMLCanvasElement | OffscreenCanvas) {
+  constructor(canvas: HTMLCanvasElement | OffscreenCanvas, opts?: { preserveDrawingBuffer?: boolean }) {
     this.canvas = canvas;
-    const gl = canvas.getContext('webgl2', { alpha: false, antialias: true, premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'high-performance' }) as WebGL2RenderingContext | null;
+    const gl = canvas.getContext('webgl2', { alpha: false, antialias: true, premultipliedAlpha: true, preserveDrawingBuffer: opts?.preserveDrawingBuffer ?? false, powerPreference: 'high-performance' }) as WebGL2RenderingContext | null;
     if (!gl) {
       this.ok = false;
       throw new Error('WebGL2 is not available in this browser');
@@ -696,7 +918,8 @@ export class Compositor {
         gl.uniform2f(u.uSize, sw, sh);
       }
 
-      const f = it.filters;
+      const g = it.grade;
+      const f = g ? g.filters : it.filters;
       const bwRef = it.isAdjustment ? W : Math.max(1, sw);
       const bhRef = it.isAdjustment ? H : Math.max(1, sh);
       const blurPx = (f.blur / 100) * W * 0.04 + it.blurAdd * (W / 1080);
@@ -714,6 +937,19 @@ export class Compositor {
       gl.uniform1f(u.uGrain, (f.grain / 100) * 0.32);
       gl.uniform1f(u.uSplit, (f.rgbSplit / 100) * 0.018);
       gl.uniform4f(u.uGrade, (f.exposure ?? 0) / 50, (f.highlights ?? 0) / 100, (f.shadows ?? 0) / 100, (f.vibrance ?? 0) / 100);
+      gl.uniform4f(u.uGrade2, (f.brilliance ?? 0) / 100, (f.clarity ?? 0) / 100, (f.blacks ?? 0) / 100, (f.whites ?? 0) / 100);
+      gl.uniform4f(u.uTone1, g?.sCurve ?? 0, g?.tealOrange ?? 0, g?.monoStrength ?? 0, (f.halation ?? 0) / 100);
+      gl.uniform4f(u.uTone2, g?.goldPop ?? 0, g?.greenShift ?? 0, g?.warmGlow ?? 0, g?.coolTint ?? 0);
+      const shT = g?.shadowTint ?? [0, 0, 0];
+      const hiT = g?.highlightTint ?? [0, 0, 0];
+      const mdT = g?.midTint ?? [0, 0, 0];
+      const fcT = g?.fadeColor ?? [0.13, 0.13, 0.13];
+      const bwT = g?.bwMix ?? [0.299, 0.587, 0.114];
+      gl.uniform3f(u.uShadowTint, shT[0], shT[1], shT[2]);
+      gl.uniform3f(u.uHighTint, hiT[0], hiT[1], hiT[2]);
+      gl.uniform3f(u.uMidTint, mdT[0], mdT[1], mdT[2]);
+      gl.uniform3f(u.uFadeColor, fcT[0], fcT[1], fcT[2]);
+      gl.uniform3f(u.uBwMix, bwT[0], bwT[1], bwT[2]);
       gl.uniform1f(u.uRadius, it.radius);
       gl.uniform1i(u.uUseMask, mask ? 1 : 0);
       const [kr, kg, kb] = hexToRgb(it.chroma.color);
@@ -724,7 +960,11 @@ export class Compositor {
       gl.uniform4f(u.uFade, it.fade[0], it.fade[1], it.fade[2], it.fade[3]);
 
       const ef = it.effect;
+      const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
       gl.uniform3f(u.uEffect, ef ? (EFFECT_IDX[ef.type] ?? 0) : 0, ef ? ef.intensity / 100 : 0, ef ? ef.speed / 100 : 0.5);
+      gl.uniform4f(u.uGlowParams, ef ? clamp01((ef.scattering ?? 55) / 100) : 0.55, ef ? clamp01((ef.threshold ?? 45) / 100) : 0.45, ef?.preserveAlpha === false ? 0 : 1, 0);
+      const [gcr, gcg, gcb] = hexToRgb(ef?.glowColor ?? '#ffffff');
+      gl.uniform3f(u.uGlowColor, gcr, gcg, gcb);
 
       const sm = it.shapeMask;
       if (sm && sm.shape !== 'none') {

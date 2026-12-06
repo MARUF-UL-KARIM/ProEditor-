@@ -1,6 +1,6 @@
 import { ALL_FORMATS, BlobSource, CanvasSink, Input } from 'mediabunny';
 import type { Asset, Project } from '../types';
-import { computePeaks, decodeAudio, ensureDenoised, measureNormGain } from './audio';
+import { computePeaks, decodeAudio, ensureDenoised, findMpegAudioOffset, measureNormGain } from './audio';
 import { idbDel, idbGet, idbKeys, idbSet } from './db';
 import { runtime, type Runtime } from './runtime';
 import { getState, useStore } from './store';
@@ -8,17 +8,88 @@ import { once, uid } from './util';
 
 const bump = () => useStore.setState((s) => ({ mediaTick: s.mediaTick + 1 }));
 
-const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|ogv|avi|ts)$/i;
-const AUDIO_EXT = /\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|weba)$/i;
-const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i;
+const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|ogv|avi|ts|mts|m2ts|3gp|3g2|flv|wmv|mpg|mpeg)$/i;
+const AUDIO_EXT =
+  /\.(mp3|wav|wave|m4a|m4b|m4r|m4p|aac|adts|ogg|oga|opus|spx|flac|weba|amr|awb|3ga|mka|wma|aif|aiff|aifc|caf|mp1|mp2|mpa|mpga|ac3|eac3|dts|alac|snd|au|ra)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|svg|ico|heic|heif)$/i;
+
+const AUDIO_MIMES = new Set([
+  'application/mp3',
+  'application/x-mp3',
+  'application/mpeg',
+  'application/x-mpeg',
+  'application/ogg',
+  'application/x-ogg',
+  'application/m4a',
+  'application/x-m4a',
+  'application/flac',
+  'application/x-flac',
+  'application/aac',
+  'application/x-aac',
+  'application/vnd.apple.mpegurl',
+]);
 
 function detectKind(mime: string, name: string): Asset['kind'] | null {
-  if (mime.startsWith('video/')) return 'video';
-  if (mime.startsWith('audio/')) return 'audio';
-  if (mime.startsWith('image/')) return 'image';
-  if (VIDEO_EXT.test(name)) return 'video';
+  const m = (mime || '').split(';')[0].trim().toLowerCase();
+  // Check extension first for ambiguous container MIMEs (e.g. audio saved as video/webm or video/mp4)
   if (AUDIO_EXT.test(name)) return 'audio';
   if (IMAGE_EXT.test(name)) return 'image';
+  if (m.startsWith('audio/') || AUDIO_MIMES.has(m)) return 'audio';
+  if (m.startsWith('image/')) return 'image';
+  if (m.startsWith('video/')) return 'video';
+  if (VIDEO_EXT.test(name)) return 'video';
+  return null;
+}
+
+async function sniffMediaKind(blob: Blob): Promise<Asset['kind'] | null> {
+  try {
+    const head = new Uint8Array(await blob.slice(0, 16384).arrayBuffer());
+    if (head.length < 4) return null;
+    const ascii = (start: number, len: number) =>
+      String.fromCharCode(...head.subarray(start, Math.min(head.length, start + len)));
+
+    // Images first so JPEG FF D8 FF never collides with audio sync
+    if (head[0] === 0x89 && ascii(1, 3) === 'PNG') return 'image';
+    if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image';
+    if (ascii(0, 4) === 'GIF8') return 'image';
+    if (head[0] === 0x42 && head[1] === 0x4d) return 'image';
+
+    // Audio signatures
+    if (ascii(0, 3) === 'ID3' || ascii(0, 4) === 'fLaC' || ascii(0, 4) === 'OggS' || ascii(0, 4) === 'caff' || ascii(0, 4) === '.snd' || ascii(0, 5) === '#!AMR') {
+      return 'audio';
+    }
+    // MP3 / ADTS AAC frame sync (scan up to 16KB for leading padding or sync frame)
+    if ((head[0] === 0xff && (head[1] & 0xe0) === 0xe0) || findMpegAudioOffset(head) >= 0) {
+      return 'audio';
+    }
+    if (ascii(0, 4) === 'RIFF' && head.length >= 12) {
+      const sub = ascii(8, 4);
+      if (sub === 'WAVE') return 'audio';
+      if (sub === 'WEBP') return 'image';
+      if (sub === 'AVI ') return 'video';
+    }
+    if (ascii(0, 4) === 'FORM' && head.length >= 12 && (ascii(8, 4) === 'AIFF' || ascii(8, 4) === 'AIFC')) {
+      return 'audio';
+    }
+    // ASF / WMA
+    if (head[0] === 0x30 && head[1] === 0x26 && head[2] === 0xb2 && head[3] === 0x75) {
+      return 'audio';
+    }
+    // ISO BMFF (MP4, M4A, MOV, 3GP)
+    if (head.length >= 12 && ascii(4, 4) === 'ftyp') {
+      const brand = ascii(8, 4);
+      if (brand === 'M4A ' || brand === 'M4B ' || brand === 'M4P ' || brand === 'M4R ' || brand === 'mp4a') return 'audio';
+      return 'video';
+    }
+    // Matroska / WebM EBML
+    if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) {
+      return 'video';
+    }
+    const textHead = ascii(0, 64).trimStart().toLowerCase();
+    if (textHead.startsWith('<svg') || (textHead.startsWith('<?xml') && textHead.includes('<svg'))) return 'image';
+  } catch {
+    /* ignore sniff error */
+  }
   return null;
 }
 
@@ -165,25 +236,66 @@ async function prepareAudio(id: string, known?: AudioBuffer | null) {
 export async function importFile(file: Blob, name?: string, quiet = false): Promise<Asset | null> {
   const st = getState();
   const fname = name ?? (file as File).name ?? 'clip';
-  const kind = detectKind(file.type, fname);
-  if (!kind) {
-    st.toast(`Can't import “${fname}” — unsupported file type`, 'error');
-    return null;
-  }
+  let kind = detectKind(file.type, fname) ?? (await sniffMediaKind(file));
+
   const missing = st.project.assets.find((a) => !runtime.has(a.id) && a.name === fname && a.size === file.size);
   const id = missing?.id ?? uid('a_');
   const url = URL.createObjectURL(file);
   const rt: Runtime = { file, url };
-  const meta: Asset = { id, name: fname, kind, size: file.size, mime: file.type, duration: 0, width: 0, height: 0, hasAudio: kind !== 'image', thumb: '' };
+  const meta: Asset = { id, name: fname, kind: kind ?? 'audio', size: file.size, mime: file.type, duration: 0, width: 0, height: 0, hasAudio: kind !== 'image', thumb: '' };
   let audio: AudioBuffer | null | undefined;
-  if (kind === 'video') {
-    const info = await probeVideo(url, file);
-    if (!info) {
+
+  if (!kind) {
+    // Unknown MIME & extension: probe audio first, then video, then image before rejecting.
+    const probedAudio = await decodeAudio(file);
+    if (probedAudio) {
+      kind = 'audio';
+      meta.kind = 'audio';
+      meta.hasAudio = true;
+      meta.duration = probedAudio.duration;
+      audio = probedAudio;
+    } else {
+      const probedVideo = await probeVideo(url, file);
+      if (probedVideo) {
+        kind = 'video';
+        meta.kind = 'video';
+        meta.hasAudio = true;
+        Object.assign(meta, probedVideo);
+      } else {
+        const probedImg = await loadImage(file);
+        if (probedImg) {
+          kind = 'image';
+          meta.kind = 'image';
+          meta.hasAudio = false;
+          rt.image = probedImg.image;
+          Object.assign(meta, { width: probedImg.width, height: probedImg.height, thumb: probedImg.thumb, duration: 0 });
+        }
+      }
+    }
+    if (!kind) {
       URL.revokeObjectURL(url);
-      st.toast(`This browser can't decode “${fname}”. Try MP4 (H.264) or WebM.`, 'error');
+      st.toast(`Can't import “${fname}” — unsupported file type`, 'error');
       return null;
     }
-    Object.assign(meta, info);
+  } else if (kind === 'video') {
+    const info = await probeVideo(url, file);
+    if (info) {
+      Object.assign(meta, info);
+    } else {
+      // Audio-only container (.webm, .mp4, .mkv, .3gp, .mov, .ogg) without a video stream
+      const fallbackAudio = await decodeAudio(file);
+      if (fallbackAudio) {
+        kind = 'audio';
+        meta.kind = 'audio';
+        meta.hasAudio = true;
+        meta.duration = fallbackAudio.duration;
+        audio = fallbackAudio;
+      } else {
+        URL.revokeObjectURL(url);
+        st.toast(`This browser can't decode “${fname}”. Try MP4 (H.264) or WebM.`, 'error');
+        return null;
+      }
+    }
   } else if (kind === 'image') {
     const img = await loadImage(file);
     if (!img) {
@@ -196,12 +308,23 @@ export async function importFile(file: Blob, name?: string, quiet = false): Prom
   } else {
     audio = await decodeAudio(file);
     if (!audio) {
-      URL.revokeObjectURL(url);
-      st.toast(`Couldn't decode audio “${fname}”`, 'error');
-      return null;
+      // If a misnamed file (e.g. .ogg/.mp4) is actually a video, try video probe before giving up.
+      const fallbackVideo = await probeVideo(url, file);
+      if (fallbackVideo) {
+        kind = 'video';
+        meta.kind = 'video';
+        meta.hasAudio = true;
+        Object.assign(meta, fallbackVideo);
+      } else {
+        URL.revokeObjectURL(url);
+        st.toast(`Couldn't decode audio “${fname}”`, 'error');
+        return null;
+      }
+    } else {
+      meta.duration = audio.duration;
     }
-    meta.duration = audio.duration;
   }
+
   runtime.set(id, rt);
   idbSet('media', id, file).catch(() => !quiet && getState().toast('Storage is full — this clip will not survive a reload', 'error'));
   if (missing) getState().patchAsset(id, meta);

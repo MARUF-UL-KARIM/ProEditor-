@@ -27,6 +27,7 @@ export function makeClip(p: Partial<Clip> & Pick<Clip, 'type' | 'trackId'>): Cli
     radius: 0,
     blend: 'normal',
     look: 'none',
+    lookIntensity: 100,
     removeBg: false,
     transitionIn: null,
     animIn: 'none',
@@ -294,6 +295,7 @@ export interface State {
   exportOpen: boolean;
   clipboard: Clip[];
   copiedAttrs: Partial<Clip> | null;
+  compareOriginal: boolean;
   loaded: boolean;
   savedAt: number;
 
@@ -308,6 +310,7 @@ export interface State {
   setZoom: (z: number) => void;
   setPanel: (p: PanelId) => void;
   setCopiedAttrs: (attrs: Partial<Clip> | null) => void;
+  setCompareOriginal: (v: boolean) => void;
   toast: (msg: string, kind?: Toast['kind']) => void;
   setJob: (id: string, label: string, progress?: number | null) => void;
   clearJob: (id: string) => void;
@@ -391,6 +394,7 @@ export const useStore = create<State>((set, get) => ({
   exportOpen: false,
   clipboard: [],
   copiedAttrs: null,
+  compareOriginal: false,
   loaded: false,
   savedAt: 0,
 
@@ -441,6 +445,7 @@ export const useStore = create<State>((set, get) => ({
   setZoom: (z) => set({ zoom: clamp(z, 4, 600) }),
   setPanel: (panel) => set({ panel }),
   setCopiedAttrs: (copiedAttrs) => set({ copiedAttrs }),
+  setCompareOriginal: (compareOriginal) => set({ compareOriginal }),
   toast: (msg, kind = 'info') => {
     const id = uid('n_');
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, msg, kind }] }));

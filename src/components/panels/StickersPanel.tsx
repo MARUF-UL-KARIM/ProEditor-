@@ -18,13 +18,13 @@ function StickerThumb({ def }: { def: StickerDef }) {
   return <img src={src} alt={def.name} draggable={false} className="h-14 w-14 object-contain" />;
 }
 
-export function StickersPanel() {
+export function StickersPanel({ embedded }: { embedded?: boolean } = {}) {
   const [cat, setCat] = useState<(typeof CATS)[number]>('All');
   const [busyId, setBusyId] = useState<string | null>(null);
   const items = cat === 'All' ? STICKERS : STICKERS.filter((s) => s.cat === cat);
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PanelHeader title="Stickers & Shapes" sub="Tap any badge, arrow or frame to drop it onto an overlay track." />
+      {!embedded && <PanelHeader title="Stickers & Shapes" sub="Tap any badge, arrow or frame to drop it onto an overlay track." />}
       <div className="scroll-thin mb-2 flex shrink-0 gap-1 overflow-x-auto px-3 pb-1">
         {CATS.map((c) => (
           <button

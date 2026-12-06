@@ -81,7 +81,55 @@ export function rgba(hex: string, a: number): string {
   return `rgba(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)},${a})`;
 }
 
-export function downloadBlob(blob: Blob, name: string) {
+interface OffcutAndroidBridge {
+  startSave?: (name: string, mime: string) => string;
+  appendSaveChunk?: (token: string, base64Chunk: string) => boolean;
+  finishSave?: (token: string) => boolean;
+  abortSave?: (token: string) => void;
+  saveFile?: (name: string, mime: string, base64Data: string) => boolean;
+}
+
+async function blobToBase64(bytes: Uint8Array): Promise<string> {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x4000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x4000));
+  }
+  return btoa(bin);
+}
+
+async function saveViaAndroidBridge(bridge: OffcutAndroidBridge, blob: Blob, name: string): Promise<boolean> {
+  const mime = blob.type || 'application/octet-stream';
+  if (bridge.startSave && bridge.appendSaveChunk && bridge.finishSave) {
+    const token = bridge.startSave(name, mime);
+    if (!token) return false;
+    try {
+      const CHUNK = 240 * 1024;
+      for (let off = 0; off < blob.size; off += CHUNK) {
+        const bytes = new Uint8Array(await blob.slice(off, Math.min(blob.size, off + CHUNK)).arrayBuffer());
+        const ok = bridge.appendSaveChunk(token, await blobToBase64(bytes));
+        if (!ok) {
+          bridge.abortSave?.(token);
+          return false;
+        }
+      }
+      return bridge.finishSave(token);
+    } catch {
+      bridge.abortSave?.(token);
+      return false;
+    }
+  }
+  if (bridge.saveFile) {
+    try {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      return bridge.saveFile(name, mime, await blobToBase64(bytes));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function triggerAnchorDownload(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -90,6 +138,18 @@ export function downloadBlob(blob: Blob, name: string) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+export function downloadBlob(blob: Blob, name: string) {
+  const win = typeof window !== 'undefined' ? (window as Window & { __offcutAndroid?: OffcutAndroidBridge }) : undefined;
+  const bridge = win?.__offcutAndroid;
+  if (bridge && (bridge.startSave || bridge.saveFile)) {
+    void saveViaAndroidBridge(bridge, blob, name).then((saved) => {
+      if (!saved) triggerAnchorDownload(blob, name);
+    });
+    return;
+  }
+  triggerAnchorDownload(blob, name);
 }
 
 export function once<T extends Event = Event>(target: EventTarget, events: string[], timeout = 15000): Promise<T | null> {

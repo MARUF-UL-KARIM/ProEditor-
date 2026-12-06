@@ -5,11 +5,13 @@ import {
   ArrowDown,
   ArrowUp,
   AudioLines,
+  AudioWaveform,
   CaseUpper,
   ClipboardPaste,
   Copy,
   Crop,
   Eraser,
+  Eye,
   FlipHorizontal2,
   FlipVertical2,
   Italic,
@@ -25,37 +27,39 @@ import {
 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import {
+  analyzeClipSilences,
   applyLook,
   applyMotion,
   applyPipPreset,
   autoDuckMusic,
   copyClipAttributes,
-  cutSilences,
   detachAudio,
   detectClipBeats,
   freezeFrameAtPlayhead,
   pasteClipAttributes,
+  removeSilencesSmart,
   replaceClipMedia,
+  resetLook,
   setDenoise,
+  setLookIntensity,
   sliceClipAtBeats,
   type MotionPreset,
   type PipPreset,
 } from '../lib/actions';
 import { previousAdjacent } from '../lib/anim';
 import {
-  CLIP_ANIMS,
+  ADJUST_FIELDS,
+  CANVAS_PRESETS,
   DEFAULT_BORDER,
   DEFAULT_CROP,
   DEFAULT_EFFECT,
   DEFAULT_FILTERS,
   DEFAULT_SHADOW,
   DEFAULT_SHAPE_MASK,
+  findLookPreset,
   FONTS,
   LOOKS,
-  LOOP_ANIMS,
   SPEED_RAMPS,
-  TRANSITIONS,
-  VIDEO_EFFECTS,
   VOICE_EFFECTS,
 } from '../lib/defaults';
 import { findFontEntry, removeCustomFont, uploadCustomFonts, useCustomFonts } from '../lib/fonts';
@@ -67,17 +71,14 @@ import type {
   AnimProp,
   BlendMode,
   Clip,
-  ClipAnim,
   Ease,
   Filters,
-  LoopAnim,
   ShapeMaskType,
   TextStyle,
-  TransitionType,
-  VideoEffectType,
   VoiceEffect,
 } from '../types';
 import { Btn, Color, cx, Field, IconBtn, Note, Section, Segmented, Select, Slider, Toggle } from './ui';
+import { ClipAnimPicker, EffectControls, LoopAnimPicker, TransitionPicker, VideoEffectPicker } from './VisualPickers';
 
 function KfButton({ clip, prop }: { clip: Clip; prop: AnimProp }) {
   const time = useStore((s) => s.time);
@@ -244,8 +245,6 @@ function TransformSection({ clip }: { clip: Clip }) {
         <AnimSlider clip={clip} prop="x" label="Position X" min={-100} max={100} k={100} step={0.5} def={0} />
         <AnimSlider clip={clip} prop="y" label="Position Y" min={-100} max={100} k={100} step={0.5} def={0} />
         <AnimSlider clip={clip} prop="rotation" label="Rotation" min={-180} max={180} def={0} unit="°" />
-        <AnimSlider clip={clip} prop="perspX" label="Perspective X" min={-75} max={75} def={0} unit="°" />
-        <AnimSlider clip={clip} prop="perspY" label="Perspective Y" min={-75} max={75} def={0} unit="°" />
         <AnimSlider clip={clip} prop="opacity" label="Opacity" min={0} max={100} k={100} def={100} unit="%" />
         {hasKf ? (
           <div className="flex items-center justify-between gap-2 rounded-lg bg-ink/60 px-2 py-1.5">
@@ -277,21 +276,31 @@ function TransformSection({ clip }: { clip: Clip }) {
               <Segmented value={clip.fit} onChange={(v) => upd({ fit: v })} options={[{ value: 'contain', label: 'Fit' }, { value: 'cover', label: 'Fill' }]} className="w-32" />
             </Field>
             <Slider label="Corner radius" value={clip.radius} min={0} max={100} def={0} onChange={(v) => upd({ radius: v }, 'radius')} />
-            <Field label="Blend">
-              <Select<BlendMode> value={clip.blend} onChange={(v) => upd({ blend: v })} className="w-36">
-                <option value="normal">Normal</option>
-                <option value="screen">Screen</option>
-                <option value="add">Add / Linear</option>
-                <option value="multiply">Multiply</option>
-                <option value="overlay">Overlay</option>
-                <option value="softLight">Soft Light</option>
-                <option value="darken">Darken</option>
-                <option value="lighten">Lighten</option>
-                <option value="difference">Difference</option>
-                <option value="exclusion">Exclusion</option>
-              </Select>
-            </Field>
           </>
+        )}
+      </Section>
+
+      <Section
+        title="3D Perspective & Blend"
+        defaultOpen={Math.abs(clip.perspX ?? 0) > 0.01 || Math.abs(clip.perspY ?? 0) > 0.01 || (clip.type !== 'text' && clip.blend !== 'normal')}
+      >
+        <AnimSlider clip={clip} prop="perspX" label="Perspective X" min={-75} max={75} def={0} unit="°" />
+        <AnimSlider clip={clip} prop="perspY" label="Perspective Y" min={-75} max={75} def={0} unit="°" />
+        {clip.type !== 'text' && (
+          <Field label="Blend">
+            <Select<BlendMode> value={clip.blend} onChange={(v) => upd({ blend: v })} className="w-36">
+              <option value="normal">Normal</option>
+              <option value="screen">Screen</option>
+              <option value="add">Add / Linear</option>
+              <option value="multiply">Multiply</option>
+              <option value="overlay">Overlay</option>
+              <option value="softLight">Soft Light</option>
+              <option value="darken">Darken</option>
+              <option value="lighten">Lighten</option>
+              <option value="difference">Difference</option>
+              <option value="exclusion">Exclusion</option>
+            </Select>
+          </Field>
         )}
       </Section>
 
@@ -395,50 +404,76 @@ function SpeedSection({ clip }: { clip: Clip }) {
   );
 }
 
-const ADJUST: { key: keyof Filters; label: string; min: number; max: number }[] = [
-  { key: 'exposure', label: 'Exposure', min: -100, max: 100 },
-  { key: 'brightness', label: 'Brightness', min: -100, max: 100 },
-  { key: 'contrast', label: 'Contrast', min: -100, max: 100 },
-  { key: 'highlights', label: 'Highlights', min: -100, max: 100 },
-  { key: 'shadows', label: 'Shadows', min: -100, max: 100 },
-  { key: 'saturation', label: 'Saturation', min: -100, max: 100 },
-  { key: 'vibrance', label: 'Vibrance', min: -100, max: 100 },
-  { key: 'temperature', label: 'Warmth', min: -100, max: 100 },
-  { key: 'tint', label: 'Tint', min: -100, max: 100 },
-  { key: 'hue', label: 'Hue shift', min: -180, max: 180 },
-  { key: 'fade', label: 'Fade', min: 0, max: 100 },
-  { key: 'sharpen', label: 'Sharpen', min: 0, max: 100 },
-  { key: 'blur', label: 'Blur', min: 0, max: 100 },
-  { key: 'vignette', label: 'Vignette', min: 0, max: 100 },
-  { key: 'grain', label: 'Film grain', min: 0, max: 100 },
-  { key: 'rgbSplit', label: 'RGB split', min: 0, max: 100 },
-];
-
 function AdjustTab({ clip }: { clip: Clip }) {
   const tick = useStore((s) => s.mediaTick);
-  const setF = (key: keyof Filters, v: number) => getState().updateClip(clip.id, { filters: { ...clip.filters, [key]: v }, look: 'custom' }, { coalesce: `f:${key}:${clip.id}` });
+  const compareOriginal = useStore((s) => s.compareOriginal);
+  // Keep clip.look + clip.lookIntensity intact so manual Adjust stacks on top of the active CapCut Filter
+  const setF = (key: keyof Filters, v: number) => getState().updateClip(clip.id, { filters: { ...clip.filters, [key]: v } }, { coalesce: `f:${key}:${clip.id}` });
   const upd = (patch: Partial<Clip>, key = 'bg') => getState().updateClip(clip.id, patch, { coalesce: key + clip.id });
   const seg = tick >= 0 ? segmenterState() : 'idle';
+  const activePreset = findLookPreset(clip.look);
+  const quickLooks = LOOKS.filter((l) => l.popular || l.id === clip.look);
   return (
     <>
-      <Section title="Look">
+      <Section
+        title="CapCut Filter"
+        right={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => getState().setCompareOriginal(!compareOriginal)}
+              title="Compare with original"
+              className={cx('inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium', compareOriginal ? 'bg-accent text-accent-ink' : 'text-muted hover:text-fg')}
+            >
+              <Eye size={11} /> {compareOriginal ? 'Original' : 'Compare'}
+            </button>
+            {activePreset && (
+              <button type="button" className="text-[11px] text-faint hover:text-fg" onClick={() => resetLook([clip.id])}>
+                Clear
+              </button>
+            )}
+            <button type="button" className="text-[11px] text-accent hover:underline" onClick={() => getState().setPanel('looks')}>
+              All ({LOOKS.length - 1})
+            </button>
+          </div>
+        }
+      >
         <div className="scroll-thin -mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1">
-          {LOOKS.map((l) => (
-            <button key={l.id} type="button" onClick={() => applyLook(l.id, [clip.id])} className={cx('shrink-0 rounded-lg px-2.5 py-1.5 text-[11.5px]', clip.look === l.id || (l.id === 'none' && !clip.look) ? 'bg-accent text-accent-ink' : 'bg-ink text-muted hover:text-fg')}>
+          {quickLooks.map((l) => (
+            <button
+              key={l.id}
+              type="button"
+              onClick={() => applyLook(l.id, [clip.id])}
+              className={cx(
+                'shrink-0 rounded-lg px-2.5 py-1.5 text-[11.5px]',
+                clip.look === l.id || (l.id === 'none' && (!clip.look || clip.look === 'none')) ? 'bg-accent text-accent-ink' : 'bg-ink text-muted hover:text-fg',
+              )}
+            >
               {l.name}
             </button>
           ))}
         </div>
+        {activePreset && (
+          <Slider
+            label="Filter intensity"
+            value={clip.lookIntensity ?? 100}
+            min={0}
+            max={100}
+            def={100}
+            format={(v) => `${Math.round(v)}%`}
+            onChange={(v) => setLookIntensity(v, [clip.id])}
+          />
+        )}
       </Section>
       <Section
-        title="Color Grading"
+        title="Adjust"
         right={
-          <button type="button" className="text-[11px] text-faint hover:text-fg" onClick={() => getState().updateClip(clip.id, { filters: { ...DEFAULT_FILTERS }, look: 'none' })}>
+          <button type="button" className="text-[11px] text-faint hover:text-fg" onClick={() => getState().updateClip(clip.id, { filters: { ...DEFAULT_FILTERS } })}>
             Reset
           </button>
         }
       >
-        {ADJUST.map((a) => (
+        {ADJUST_FIELDS.map((a) => (
           <Slider key={a.key} label={a.label} value={clip.filters[a.key] ?? 0} min={a.min} max={a.max} def={0} onChange={(v) => setF(a.key, v)} />
         ))}
       </Section>
@@ -485,19 +520,24 @@ function FxMaskTab({ clip }: { clip: Clip }) {
   return (
     <>
       <Section title="Video Effect">
-        <Select<VideoEffectType> value={ef.type} onChange={(v) => upd({ effect: { ...ef, type: v } })} label="Effect">
-          {VIDEO_EFFECTS.map((e) => (
-            <option key={e.id} value={e.id}>
-              {e.name}
-            </option>
-          ))}
-        </Select>
-        {ef.type !== 'none' && (
-          <>
-            <Slider label="Intensity" value={ef.intensity} min={5} max={100} def={60} format={(v) => `${Math.round(v)}%`} onChange={(v) => upd({ effect: { ...ef, intensity: v } }, 'efi')} />
-            <Slider label="Speed" value={ef.speed} min={5} max={100} def={50} format={(v) => `${Math.round(v)}%`} onChange={(v) => upd({ effect: { ...ef, speed: v } }, 'efs')} />
-          </>
-        )}
+        <VideoEffectPicker
+          compact
+          value={ef.type}
+          onSelect={(v) =>
+            upd({
+              effect: {
+                ...ef,
+                type: v,
+                intensity: v === 'glow' && ef.type !== 'glow' ? 85 : ef.intensity,
+                scattering: ef.scattering ?? 55,
+                threshold: ef.threshold ?? 45,
+                glowColor: ef.glowColor ?? '#ffffff',
+                preserveAlpha: ef.preserveAlpha ?? true,
+              },
+            })
+          }
+        />
+        <EffectControls compact effect={ef} onChange={(patch, key) => upd({ effect: { ...ef, ...patch } }, key ?? 'fx')} />
       </Section>
       <Section
         title="Shape Mask"
@@ -535,12 +575,14 @@ function FxMaskTab({ clip }: { clip: Clip }) {
 
 function AudioSection({ clip }: { clip: Clip }) {
   const tick = useStore((s) => s.mediaTick);
-  const [minSilence, setMinSilence] = useState(0.45);
+  const [minSilence, setMinSilence] = useState(0.5);
+  const [syncVideoAudio, setSyncVideoAudio] = useState(true);
   const rt = clip.assetId && tick >= 0 ? runtime.get(clip.assetId) : undefined;
   const upd = (patch: Partial<Clip>, key: string) => getState().updateClip(clip.id, patch, { coalesce: key + clip.id });
   if (rt && rt.audio === null) return <div className="p-4 text-[12px] text-muted">This clip has no audio track.</div>;
   const loading = !rt || rt.audio === undefined;
   const panPct = Math.round((clip.pan ?? 0) * 100);
+  const silPreview = !loading ? analyzeClipSilences(clip.id, { minSilence, thresholdDb: -34 }) : null;
   return (
     <>
       <Section title="Volume & Pan">
@@ -573,10 +615,53 @@ function AudioSection({ clip }: { clip: Clip }) {
         <Toggle label="Enhance voice" hint="Rumble filter, presence lift and gentle compression." value={clip.enhance} onChange={(v) => upd({ enhance: v }, 'enh')} />
         <Toggle label="Normalise loudness" hint={rt?.normGain ? `Applies ${(20 * Math.log10(rt.normGain)).toFixed(1)} dB to hit speech level.` : 'Evens out quiet recordings.'} value={clip.normalize} onChange={(v) => upd({ normalize: v }, 'norm')} />
       </Section>
-      <Section title="Beats & Tightening">
-        <Slider label="Cut pauses longer than" value={minSilence} min={0.2} max={1.5} step={0.05} format={(v) => `${v.toFixed(2)}s`} onChange={setMinSilence} />
-        <Btn className="w-full" disabled={loading} onClick={() => cutSilences(clip.id, minSilence)}>
-          <Scissors size={14} /> Cut silences
+      <Section title="Silence Removal & Beats" defaultOpen={false}>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] text-muted">Min silence (sec)</span>
+          <div className="flex items-center gap-1">
+            <input
+              type="number"
+              min={0.1}
+              max={15}
+              step={0.05}
+              value={minSilence}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (!Number.isNaN(v)) setMinSilence(clamp(v, 0.1, 15));
+              }}
+              aria-label="Minimum silence seconds"
+              className="h-6 w-14 rounded border border-line bg-ink px-1.5 text-right font-mono text-[11.5px] text-fg focus:border-accent focus:outline-none"
+            />
+            <span className="text-[11px] text-faint">s</span>
+          </div>
+        </div>
+        <Slider value={Math.min(5, minSilence)} min={0.15} max={5} step={0.05} def={0.5} onChange={setMinSilence} />
+        <div className="flex gap-1">
+          {[0.3, 0.5, 1.0, 1.5, 2.0].map((v) => (
+            <Btn key={v} size="sm" className="h-6 flex-1 px-0 text-[10.5px]" active={Math.abs(minSilence - v) < 0.01} onClick={() => setMinSilence(v)}>
+              {v}s
+            </Btn>
+          ))}
+        </div>
+        <Toggle
+          label="Sync Video + Audio"
+          hint="Keep detached/layered video and audio tracks locked together."
+          value={syncVideoAudio}
+          onChange={setSyncVideoAudio}
+        />
+        {silPreview && (
+          <div className="text-[11px] text-muted">
+            {silPreview.silences.length
+              ? `Found ${silPreview.silences.length} pause${silPreview.silences.length > 1 ? 's' : ''} · saves ${silPreview.removedSec.toFixed(1)}s`
+              : `No silences ≥ ${minSilence.toFixed(2)}s detected`}
+          </div>
+        )}
+        <Btn
+          className="w-full"
+          disabled={loading || !silPreview?.silences.length}
+          onClick={() => removeSilencesSmart({ refClipId: clip.id, mode: syncVideoAudio ? 'sync' : 'clip', minSilence, thresholdDb: -34 })}
+        >
+          <Scissors size={14} /> Remove silences
         </Btn>
         <div className="grid grid-cols-2 gap-1.5">
           <Btn size="sm" disabled={loading} onClick={() => detectClipBeats(clip.id)}>
@@ -586,6 +671,9 @@ function AudioSection({ clip }: { clip: Clip }) {
             Slice at beats
           </Btn>
         </div>
+        <Btn size="sm" className="w-full" onClick={() => getState().setPanel('beats')}>
+          <AudioWaveform size={13} /> Open Audio Studio…
+        </Btn>
         <Btn className="w-full" disabled={loading} onClick={() => autoDuckMusic(clip.id)}>
           Auto-duck under voiceover
         </Btn>
@@ -609,72 +697,101 @@ const MOTIONS: { id: MotionPreset; name: string }[] = [
 
 function AnimateTab({ clip }: { clip: Clip }) {
   const project = useStore((s) => s.project);
+  const [animTab, setAnimTab] = useState<'in' | 'out' | 'loop' | 'cut'>('in');
   const upd = (patch: Partial<Clip>, key = 'anim') => getState().updateClip(clip.id, patch, { coalesce: key + clip.id });
   const prev = previousAdjacent(project, clip);
-  const anims = clip.type === 'text' ? CLIP_ANIMS : CLIP_ANIMS.filter((a) => a.id !== 'typewriter');
   const nKf = Object.values(clip.keyframes).reduce((m, k) => m + (k?.length ?? 0), 0);
+  const activeTab = clip.type === 'text' && animTab === 'cut' ? 'in' : animTab;
+
   if (clip.type === 'adjustment') {
     return (
       <Section title="Adjustment Strength">
         <AnimSlider clip={clip} prop="opacity" label="Opacity / Mix" min={0} max={100} k={100} def={100} unit="%" />
-        <Field label="Fade In / Out">
-          <Select<ClipAnim> value={clip.animIn} onChange={(v) => upd({ animIn: v, animOut: v })} className="w-36">
-            <option value="none">None</option>
-            <option value="fade">Fade</option>
-          </Select>
-        </Field>
+        <div className="space-y-1">
+          <div className="text-[11.5px] text-muted">Fade In / Out</div>
+          <div className="grid grid-cols-2 gap-1.5">
+            {(
+              [
+                ['none', 'Hard Cut'],
+                ['fade', 'Smooth Fade'],
+              ] as const
+            ).map(([val, label]) => (
+              <Btn key={val} size="sm" active={clip.animIn === val} onClick={() => upd({ animIn: val, animOut: val })}>
+                {label}
+              </Btn>
+            ))}
+          </div>
+        </div>
         <Slider label="Duration" value={clip.animDur} min={0.05} max={1.5} step={0.05} def={0.35} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => upd({ animDur: v }, 'animdur')} />
       </Section>
     );
   }
   return (
     <>
-      <Section title="In / Out / Loop">
-        <Field label="In">
-          <Select<ClipAnim> value={clip.animIn} onChange={(v) => upd({ animIn: v })} className="w-36">
-            {anims.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label="Out">
-          <Select<ClipAnim> value={clip.animOut} onChange={(v) => upd({ animOut: v })} className="w-36">
-            {anims
-              .filter((a) => a.id !== 'typewriter')
-              .map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                </option>
-              ))}
-          </Select>
-        </Field>
-        <Slider label="In / Out length" value={clip.animDur} min={0.05} max={1.5} step={0.05} def={0.35} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => upd({ animDur: v }, 'animdur')} />
-        <Field label="Loop / Combo">
-          <Select<LoopAnim> value={clip.animLoop ?? 'none'} onChange={(v) => upd({ animLoop: v })} className="w-36">
-            {LOOP_ANIMS.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-          </Select>
-        </Field>
+      <Section title="Animation & Transition">
+        <Segmented
+          value={activeTab}
+          onChange={setAnimTab}
+          options={
+            clip.type === 'text'
+              ? [
+                  { value: 'in', label: clip.animIn !== 'none' ? 'In •' : 'In' },
+                  { value: 'out', label: clip.animOut !== 'none' ? 'Out •' : 'Out' },
+                  { value: 'loop', label: clip.animLoop && clip.animLoop !== 'none' ? 'Loop •' : 'Loop' },
+                ]
+              : [
+                  { value: 'in', label: clip.animIn !== 'none' ? 'In •' : 'In' },
+                  { value: 'out', label: clip.animOut !== 'none' ? 'Out •' : 'Out' },
+                  { value: 'loop', label: clip.animLoop && clip.animLoop !== 'none' ? 'Loop •' : 'Loop' },
+                  { value: 'cut', label: clip.transitionIn ? 'Cut •' : 'Cut' },
+                ]
+          }
+        />
+
+        {activeTab === 'in' && (
+          <div className="space-y-2.5 pt-1">
+            <Slider label="In length" value={clip.animDur} min={0.05} max={1.5} step={0.05} def={0.35} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => upd({ animDur: v }, 'animdur')} />
+            <ClipAnimPicker compact mode="in" includeTypewriter={clip.type === 'text'} value={clip.animIn} onSelect={(v) => upd({ animIn: v })} />
+          </div>
+        )}
+
+        {activeTab === 'out' && (
+          <div className="space-y-2.5 pt-1">
+            <Slider label="Out length" value={clip.animDur} min={0.05} max={1.5} step={0.05} def={0.35} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => upd({ animDur: v }, 'animdur')} />
+            <ClipAnimPicker compact mode="out" includeTypewriter={false} value={clip.animOut} onSelect={(v) => upd({ animOut: v })} />
+          </div>
+        )}
+
+        {activeTab === 'loop' && (
+          <div className="pt-1">
+            <LoopAnimPicker compact value={clip.animLoop ?? 'none'} onSelect={(v) => upd({ animLoop: v })} />
+          </div>
+        )}
+
+        {activeTab === 'cut' && clip.type !== 'text' && (
+          <div className="space-y-2.5 pt-1">
+            {clip.transitionIn && (
+              <Slider
+                label="Transition length"
+                value={clip.transitionIn.duration}
+                min={0.1}
+                max={2}
+                step={0.05}
+                def={0.5}
+                format={(v) => `${v.toFixed(2)}s`}
+                onChange={(v) => upd({ transitionIn: { ...clip.transitionIn!, duration: v } }, 'trd')}
+              />
+            )}
+            <TransitionPicker
+              compact
+              allowNone
+              value={clip.transitionIn?.type ?? null}
+              onSelect={(v) => upd({ transitionIn: v ? { type: v, duration: clip.transitionIn?.duration ?? 0.5 } : null })}
+            />
+            {!prev && <p className="text-[11px] leading-snug text-faint">No clip touches this one on the left, so the transition plays against the background.</p>}
+          </div>
+        )}
       </Section>
-      {clip.type !== 'text' && (
-        <Section title="Transition from previous clip">
-          <Select<TransitionType | 'none'> value={clip.transitionIn?.type ?? 'none'} onChange={(v) => upd({ transitionIn: v === 'none' ? null : { type: v, duration: clip.transitionIn?.duration ?? 0.5 } })}>
-            <option value="none">None (hard cut)</option>
-            {TRANSITIONS.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
-              </option>
-            ))}
-          </Select>
-          {clip.transitionIn && <Slider label="Length" value={clip.transitionIn.duration} min={0.1} max={2} step={0.05} def={0.5} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => upd({ transitionIn: { ...clip.transitionIn!, duration: v } }, 'trd')} />}
-          {!prev && <p className="text-[11px] leading-snug text-faint">No clip touches this one on the left, so the transition plays against the background.</p>}
-        </Section>
-      )}
       <Section title="Motion presets">
         <div className="grid grid-cols-2 gap-1.5">
           {MOTIONS.map((m) => (
@@ -857,6 +974,9 @@ function TextTab({ clip }: { clip: Clip }) {
 export function Inspector({ tab: controlledTab, onTabChange }: { tab?: string; onTabChange?: (tab: string) => void } = {}) {
   const selection = useStore((s) => s.selection);
   const copiedAttrs = useStore((s) => s.copiedAttrs);
+  const width = useStore((s) => s.project.width);
+  const height = useStore((s) => s.project.height);
+  const background = useStore((s) => s.project.background);
   const clip = useStore((s) => (s.selection.length === 1 ? s.project.clips.find((c) => c.id === s.selection[0]) : undefined));
   const [innerTab, setInnerTab] = useState<string>('main');
   const tab = controlledTab ?? innerTab;
@@ -864,10 +984,10 @@ export function Inspector({ tab: controlledTab, onTabChange }: { tab?: string; o
 
   if (!clip) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+      <div className="flex h-full flex-col">
         {selection.length > 1 ? (
-          <>
-            <p className="text-[13px] text-fg">{selection.length} clips selected</p>
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <p className="text-[13px] font-medium text-fg">{selection.length} clips selected</p>
             <div className="flex flex-wrap justify-center gap-2">
               <Btn onClick={() => getState().duplicateSelected()}>
                 <Copy size={14} /> Duplicate
@@ -881,14 +1001,44 @@ export function Inspector({ tab: controlledTab, onTabChange }: { tab?: string; o
                 <Trash2 size={14} /> Delete
               </Btn>
             </div>
-          </>
+          </div>
         ) : (
-          <>
-            <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-raised text-muted">
-              <MousePointerClick size={20} />
-            </span>
-            <p className="max-w-[220px] text-[12.5px] leading-relaxed text-muted">Select a clip on the timeline or in the preview to edit its transform, colour, FX, audio and animation.</p>
-          </>
+          <div className="scroll-thin flex-1 overflow-y-auto">
+            <div className="border-b border-line px-3.5 py-3">
+              <h2 className="font-display text-[13.5px] font-semibold tracking-tight text-fg">Canvas Setup</h2>
+              <p className="mt-0.5 text-[11px] text-muted">Project aspect ratio & background</p>
+            </div>
+            <Section title="Aspect Ratio">
+              <div className="grid grid-cols-2 gap-1.5">
+                {CANVAS_PRESETS.map((p) => {
+                  const active = p.w === width && p.h === height;
+                  return (
+                    <Btn
+                      key={p.id}
+                      size="sm"
+                      active={active}
+                      className="justify-between px-2.5"
+                      onClick={() => getState().setCanvas(p.w, p.h)}
+                    >
+                      <span className="font-mono text-[11px]">{p.label}</span>
+                      <span className="truncate text-[10.5px] opacity-75">{p.hint}</span>
+                    </Btn>
+                  );
+                })}
+              </div>
+              <Field label="Background color">
+                <Color value={background} onChange={(v) => getState().patchProject({ background: v })} label="Canvas background colour" />
+              </Field>
+            </Section>
+            <div className="flex flex-col items-center gap-2 px-5 py-7 text-center">
+              <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-raised text-muted">
+                <MousePointerClick size={18} />
+              </span>
+              <p className="max-w-[210px] text-[11.5px] leading-relaxed text-muted">
+                Select any clip on the timeline or stage to adjust transform, color, FX, audio & animation.
+              </p>
+            </div>
+          </div>
         )}
       </div>
     );
@@ -899,7 +1049,7 @@ export function Inspector({ tab: controlledTab, onTabChange }: { tab?: string; o
       ? [
           { id: 'main', label: 'Text' },
           { id: 'transform', label: 'Layout' },
-          { id: 'animate', label: 'Animate' },
+          { id: 'animate', label: 'Anim' },
         ]
       : clip.type === 'audio'
         ? [
@@ -908,24 +1058,24 @@ export function Inspector({ tab: controlledTab, onTabChange }: { tab?: string; o
           ]
         : clip.type === 'adjustment'
           ? [
-              { id: 'adjust', label: 'Adjust' },
-              { id: 'fx', label: 'FX & Mask' },
+              { id: 'adjust', label: 'Color' },
+              { id: 'fx', label: 'FX' },
               { id: 'animate', label: 'Fade' },
             ]
           : clip.type === 'image'
             ? [
-                { id: 'main', label: 'Transform' },
-                { id: 'adjust', label: 'Adjust' },
-                { id: 'fx', label: 'FX & Mask' },
-                { id: 'animate', label: 'Animate' },
+                { id: 'main', label: 'Basic' },
+                { id: 'adjust', label: 'Color' },
+                { id: 'fx', label: 'FX' },
+                { id: 'animate', label: 'Anim' },
               ]
             : [
-                { id: 'main', label: 'Transform' },
+                { id: 'main', label: 'Basic' },
                 { id: 'speed', label: 'Speed' },
-                { id: 'adjust', label: 'Adjust' },
-                { id: 'fx', label: 'FX & Mask' },
+                { id: 'adjust', label: 'Color' },
+                { id: 'fx', label: 'FX' },
                 { id: 'audio', label: 'Audio' },
-                { id: 'animate', label: 'Animate' },
+                { id: 'animate', label: 'Anim' },
               ];
   const cur = tabs.some((t) => t.id === tab) ? tab : tabs[0].id;
 
@@ -949,14 +1099,14 @@ export function Inspector({ tab: controlledTab, onTabChange }: { tab?: string; o
           )}
         />
         <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{clip.type === 'text' ? (clip.caption ? 'Caption' : 'Text') : clip.name || 'Adjustment'}</span>
-        <span className="shrink-0 font-mono text-[11px] text-faint">{formatClock(clip.duration)}</span>
+        <span className="shrink-0 font-mono text-[11px] tabular-nums text-faint">{formatClock(clip.duration)}</span>
         <IconBtn label="Delete clip" className="h-7 w-7" onClick={() => getState().removeClips([clip.id])}>
           <Trash2 size={14} />
         </IconBtn>
       </div>
       {tabs.length > 1 && (
-        <div className="scroll-thin shrink-0 overflow-x-auto border-b border-line px-2 py-1.5">
-          <Segmented value={cur} onChange={setTab} options={tabs.map((t) => ({ value: t.id, label: t.label }))} className="min-w-max" />
+        <div className="shrink-0 border-b border-line px-2 py-1.5">
+          <Segmented value={cur} onChange={setTab} options={tabs.map((t) => ({ value: t.id, label: t.label }))} className="w-full" />
         </div>
       )}
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain pb-6">

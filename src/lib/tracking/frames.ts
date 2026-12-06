@@ -47,6 +47,7 @@ function drawVideoFrame(ctx: CanvasRenderingContext2D, vf: VideoFrame, w: number
 
 const sampleLutCache = {
   key: '',
+  oneTap: false,
   xCoords0: new Int32Array(0),
   xCoords1: new Int32Array(0),
   yCoords0: new Int32Array(0),
@@ -77,6 +78,7 @@ function getSampleCoords(vw: number, vh: number, vx: number, vy: number, rot: nu
   const maxY = vy + vh - 1;
   const dX = stepX > 1.35 ? stepX * 0.25 : 0;
   const dY = stepY > 1.35 ? stepY * 0.25 : 0;
+  sampleLutCache.oneTap = dX === 0 && dY === 0;
 
   if (!swapXY) {
     for (let ox = 0; ox < w; ox++) {
@@ -145,7 +147,7 @@ function sampleToImageData(
 ): ImageData {
   const dst = new Uint8ClampedArray(w * h * 4);
   const swapXY = rot === 90 || rot === 270;
-  const { xCoords0, xCoords1, yCoords0, yCoords1 } = getSampleCoords(vw, vh, vx, vy, rot, flip, w, h);
+  const { oneTap, xCoords0, xCoords1, yCoords0, yCoords1 } = getSampleCoords(vw, vh, vx, vy, rot, flip, w, h);
 
   if (fmt === 'RGBA' || fmt === 'RGBX' || fmt === 'BGRA' || fmt === 'BGRX') {
     const off0 = layouts[0].offset;
@@ -154,7 +156,19 @@ function sampleToImageData(
     const rCh = bgr ? 2 : 0;
     const bCh = bgr ? 0 : 2;
     let di = 0;
-    if (!swapXY) {
+    if (!swapXY && oneTap) {
+      for (let oy = 0; oy < h; oy++) {
+        const row0 = off0 + yCoords0[oy] * str0;
+        for (let ox = 0; ox < w; ox++) {
+          const p00 = row0 + (xCoords0[ox] << 2);
+          dst[di] = raw[p00 + rCh];
+          dst[di + 1] = raw[p00 + 1];
+          dst[di + 2] = raw[p00 + bCh];
+          dst[di + 3] = 255;
+          di += 4;
+        }
+      }
+    } else if (!swapXY) {
       for (let oy = 0; oy < h; oy++) {
         const row0 = off0 + yCoords0[oy] * str0;
         const row1 = off0 + yCoords1[oy] * str0;
@@ -204,7 +218,31 @@ function sampleToImageData(
   const vStr = isNv12 ? uStr : layouts[2].stride;
 
   let di = 0;
-  if (!swapXY) {
+  if (!swapXY && oneTap) {
+    for (let oy = 0; oy < h; oy++) {
+      const sy0 = yCoords0[oy];
+      const yRow0 = yOff + sy0 * yStr;
+      const cy = sy0 >> 1;
+      const uRow = uOff + cy * uStr;
+      const vRow = vOff + cy * vStr;
+      for (let ox = 0; ox < w; ox++) {
+        const sx0 = xCoords0[ox];
+        const Y = raw[yRow0 + sx0] - yBias;
+        const cx = sx0 >> 1;
+        const U = (isNv12 ? raw[uRow + (cx << 1)] : raw[uRow + cx]) - 128;
+        const V = (isNv12 ? raw[uRow + (cx << 1) + 1] : raw[vRow + cx]) - 128;
+        const c = cyMul * Y + 128;
+        const r = (c + rvMul * V) >> 8;
+        const g = (c - guMul * U - gvMul * V) >> 8;
+        const b = (c + buMul * U) >> 8;
+        dst[di] = r < 0 ? 0 : r > 255 ? 255 : r;
+        dst[di + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        dst[di + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        dst[di + 3] = 255;
+        di += 4;
+      }
+    }
+  } else if (!swapXY) {
     for (let oy = 0; oy < h; oy++) {
       const sy0 = yCoords0[oy], sy1 = yCoords1[oy];
       const yRow0 = yOff + sy0 * yStr;
@@ -310,7 +348,7 @@ async function openDirectWebCodecsSource(
       (await packetSink.getFirstKeyPacket({ verifyKeyPackets: true }));
     if (!keyPacket || keyPacket.sideData?.alpha) throw new Error('fallback to sample sink');
 
-    const MAX_QUEUE = 4;
+    const MAX_QUEUE = 8;
     const ready: { t: number; img: ImageData }[] = [];
     let rawScratch: Uint8Array | null = null;
     let opaqueCanvas: HTMLCanvasElement | null = null;
