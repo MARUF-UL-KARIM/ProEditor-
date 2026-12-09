@@ -50,7 +50,7 @@ function loadNano(base: string) {
       ort.env.wasm.wasmPaths = ortBase;
       const canThread = self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
       const wantThreads = canThread
-        ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) >> 1))
+        ? Math.min(2, Math.max(1, (navigator.hardwareConcurrency || 2) >> 1))
         : 1;
       ort.env.wasm.numThreads = wantThreads;
       const fetchModel = async (name: string) => {
@@ -61,6 +61,42 @@ function loadNano(base: string) {
         return new Uint8Array(await res.arrayBuffer());
       };
       const [bb, hd] = await Promise.all([fetchModel('nanotrack_backbone_dyn.onnx'), fetchModel('nanotrack_head_sim.onnx')]);
+
+      type ReleasableSession = OrtSession & { release?: () => Promise<void> };
+      const navGpu = typeof navigator !== 'undefined' ? (navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }).gpu : undefined;
+      if (navGpu) {
+        let gpuBb: ReleasableSession | null = null;
+        let gpuHd: ReleasableSession | null = null;
+        try {
+          const adapter = await navGpu.requestAdapter();
+          if (adapter) {
+            const gpuOpts = { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' as const };
+            gpuBb = (await ort.InferenceSession.create(bb, gpuOpts)) as unknown as ReleasableSession;
+            gpuHd = (await ort.InferenceSession.create(hd, gpuOpts)) as unknown as ReleasableSession;
+            const zDummy = new ort.Tensor('float32', new Float32Array(3 * 127 * 127), [1, 3, 127, 127]);
+            const xDummy = new ort.Tensor('float32', new Float32Array(3 * 255 * 255), [1, 3, 255, 255]);
+            const zFeat = (await gpuBb.run({ [gpuBb.inputNames[0]]: zDummy }))[gpuBb.outputNames[0]];
+            // Warmup + time 2 passes to verify WebGPU beats WASM SIMD latency on this device
+            for (let i = 0; i < 2; i++) {
+              const xf = (await gpuBb.run({ [gpuBb.inputNames[0]]: xDummy }))[gpuBb.outputNames[0]];
+              await gpuHd.run({ [gpuHd.inputNames[0]]: zFeat, [gpuHd.inputNames[1]]: xf });
+            }
+            const t0 = performance.now();
+            for (let i = 0; i < 2; i++) {
+              const xf = (await gpuBb.run({ [gpuBb.inputNames[0]]: xDummy }))[gpuBb.outputNames[0]];
+              await gpuHd.run({ [gpuHd.inputNames[0]]: zFeat, [gpuHd.inputNames[1]]: xf });
+            }
+            const avgMs = (performance.now() - t0) * 0.5;
+            if (avgMs < 18) {
+              return { ort: ort as unknown as OrtLike, backbone: gpuBb, head: gpuHd };
+            }
+          }
+        } catch {
+          /* fall back cleanly to WASM */
+        }
+        await Promise.all([gpuBb?.release?.(), gpuHd?.release?.()]).catch(() => undefined);
+      }
+
       const opts = {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all' as const,

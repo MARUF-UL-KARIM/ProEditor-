@@ -80,12 +80,15 @@ class Fft2 {
       const step = n / len;
       for (let i = 0; i < n; i += len) {
         for (let k = 0; k < half; k++) {
-          const c = wr[k * step];
-          const s = wi[k * step] * sign;
+          const idx = k * step;
+          const c = wr[idx];
+          const s = wi[idx] * sign;
           const a = offset + (i + k) * stride;
           const b = a + half * stride;
-          const tr = re[b] * c - im[b] * s;
-          const ti = re[b] * s + im[b] * c;
+          const rb = re[b];
+          const ib = im[b];
+          const tr = rb * c - ib * s;
+          const ti = rb * s + ib * c;
           re[b] = re[a] - tr;
           im[b] = im[a] - ti;
           re[a] += tr;
@@ -102,13 +105,15 @@ class Fft2 {
     for (let y = 0; y < n; y++) this.pass(re, im, y * n, 1, inverse);
     for (let x = 0; x < n; x++) {
       for (let y = 0; y < n; y++) {
-        cr[y] = re[y * n + x];
-        ci[y] = im[y * n + x];
+        const p = y * n + x;
+        cr[y] = re[p];
+        ci[y] = im[p];
       }
       this.pass(cr, ci, 0, 1, inverse);
       for (let y = 0; y < n; y++) {
-        re[y * n + x] = cr[y];
-        im[y * n + x] = ci[y];
+        const p = y * n + x;
+        re[p] = cr[y];
+        im[p] = ci[y];
       }
     }
     if (inverse) {
@@ -201,8 +206,9 @@ export class PhaseWindow {
       const pi = this.pi;
       for (let i = 0; i < len; i++) {
         // F_curr · conj(F_prev), whitened
-        const xr = cr[i] * pr[i] + ci[i] * pi[i];
-        const xi = ci[i] * pr[i] - cr[i] * pi[i];
+        const crv = cr[i], civ = ci[i], prv = pr[i], piv = pi[i];
+        const xr = crv * prv + civ * piv;
+        const xi = civ * prv - crv * piv;
         const m = Math.sqrt(xr * xr + xi * xi) + 1e-6;
         cr[i] = xr / m;
         ci[i] = xi / m;
@@ -213,22 +219,19 @@ export class PhaseWindow {
 
       let best = 0;
       let bestV = -Infinity;
-      for (let i = 0; i < len; i++) {
-        if (cr[i] > bestV) {
-          bestV = cr[i];
-          best = i;
-        }
-      }
-      const by = (best / n) | 0;
-      const bx = best - by * n;
-      // sidelobe statistics away from the peak (compute total energy, then subtract 5×5 peak neighbourhood)
       let sum = 0;
       let sum2 = 0;
       for (let i = 0; i < len; i++) {
         const v = cr[i];
         sum += v;
         sum2 += v * v;
+        if (v > bestV) {
+          bestV = v;
+          best = i;
+        }
       }
+      const by = (best / n) | 0;
+      const bx = best - by * n;
       let cnt = len;
       const yMin = by - 2 < 0 ? 0 : by - 2;
       const yMax = by + 2 >= n ? n - 1 : by + 2;
@@ -278,16 +281,15 @@ let srYRow = new Int32Array(0);
 
 /**
  * Fill `out` (n×n) with the luma of the frame rectangle centred on (cx, cy) with half-extents (hx, hy).
- * Each cell averages a small box of frame pixels, so a coarse window still sees an anti-aliased picture — plain
- * point sampling would alias the texture and the correlation peak would wander.
+ * Uses up to 2×2 footprint taps so coarse downscales avoid texture aliasing at low CPU cost.
  */
 export function sampleRect(rgba: Uint8ClampedArray | Uint8Array, fw: number, fh: number, cx: number, cy: number, hx: number, hy: number, n: number, out: Float32Array): void {
   const sx = (2 * hx) / n;
   const sy = (2 * hy) / n;
   const x0 = cx - hx;
   const y0 = cy - hy;
-  const tapsX = Math.max(1, Math.min(3, Math.round(sx)));
-  const tapsY = Math.max(1, Math.min(3, Math.round(sy)));
+  const tapsX = sx >= 6.0 ? 4 : sx >= 3.0 ? 3 : sx >= 1.7 ? 2 : 1;
+  const tapsY = sy >= 6.0 ? 4 : sy >= 3.0 ? 3 : sy >= 1.7 ? 2 : 1;
   const maxX = fw - 1;
   const maxY = fh - 1;
   const inv = 0.00390625 / (tapsX * tapsY);
@@ -330,6 +332,30 @@ export function sampleRect(rgba: Uint8ClampedArray | Uint8Array, fw: number, fh:
     return;
   }
 
+  if (tapsX === 2 && tapsY === 2) {
+    for (let j = 0; j < n; j++) {
+      const dst = j * n;
+      const yBase = j << 1;
+      const r0 = srYRow[yBase];
+      const r1 = srYRow[yBase + 1];
+      for (let i = 0; i < n; i++) {
+        const xBase = i << 1;
+        const x0o = srXOff[xBase];
+        const x1o = srXOff[xBase + 1];
+        const p00 = r0 + x0o;
+        const p01 = r0 + x1o;
+        const p10 = r1 + x0o;
+        const p11 = r1 + x1o;
+        out[dst + i] =
+          (77 * (rgba[p00] + rgba[p01] + rgba[p10] + rgba[p11]) +
+            150 * (rgba[p00 + 1] + rgba[p01 + 1] + rgba[p10 + 1] + rgba[p11 + 1]) +
+            29 * (rgba[p00 + 2] + rgba[p01 + 2] + rgba[p10 + 2] + rgba[p11 + 2])) *
+          inv;
+      }
+    }
+    return;
+  }
+
   for (let j = 0; j < n; j++) {
     const dst = j * n;
     const yBase = j * tapsY;
@@ -351,15 +377,32 @@ export function sampleRect(rgba: Uint8ClampedArray | Uint8Array, fw: number, fh:
 const GLOBAL_N = 64;
 const LOCAL_N = 32;
 
+function sparseMad(a: Float32Array, b: Float32Array, len: number, step = 5): number {
+  let s = 0;
+  let c = 0;
+  for (let i = 0; i < len; i += step) {
+    const d = a[i] - b[i];
+    s += d >= 0 ? d : -d;
+    c++;
+  }
+  return c > 0 ? s / c : 1;
+}
+
 /**
  * The pixel-motion sensor pair used by the trackers: camera shake from the whole frame and the target's own
- * motion from a window around it. Both are cheap (one forward + one inverse 32²/64² transform per frame).
+ * motion from a window around it. Static camera frames short-circuit the 64² FFT cleanly via sparse L1 check.
  */
 export class PixelMotion {
   private global = new PhaseWindow(GLOBAL_N);
   private local = new PhaseWindow(LOCAL_N);
   private gbuf = new Float32Array(GLOBAL_N * GLOBAL_N);
+  private prevGbuf = new Float32Array(GLOBAL_N * GLOBAL_N);
+  private hasPrevGbuf = false;
+  private globalSpecStale = false;
   private lbuf = new Float32Array(LOCAL_N * LOCAL_N);
+  private prevLbuf = new Float32Array(LOCAL_N * LOCAL_N);
+  private hasPrevLbuf = false;
+  private localSpecStale = false;
   private lcx = 0;
   private lcy = 0;
   private lhx = 0;
@@ -370,6 +413,7 @@ export class PixelMotion {
   private prevRgba: Uint8ClampedArray | null = null;
   private prevW = 0;
   private prevH = 0;
+  private recentPeak = 0;
 
   /** last measured camera motion (frame px) */
   gdx = 0;
@@ -385,10 +429,15 @@ export class PixelMotion {
   reset() {
     this.global.reset();
     this.local.reset();
+    this.hasPrevGbuf = false;
+    this.globalSpecStale = false;
+    this.hasPrevLbuf = false;
+    this.localSpecStale = false;
     this.primed = false;
     this.pending = false;
     this.globalPending = false;
     this.prevRgba = null;
+    this.recentPeak = 0;
     this.gdx = this.gdy = this.ldx = this.ldy = 0;
     this.gOk = this.lOk = false;
     this.shake = false;
@@ -408,10 +457,14 @@ export class PixelMotion {
     const size = Math.max(bw, bh);
     this.lcx = cx;
     this.lcy = cy;
-    this.lhx = this.lhy = Math.max(size * 0.9, Math.min(size * 0.9, 160));
+    this.lhx = this.lhy = Math.max(12, Math.min(size * 0.9, 160));
     this.primed = true;
     this.pending = true;
     this.globalPending = true;
+    this.hasPrevGbuf = false;
+    this.hasPrevLbuf = false;
+    this.globalSpecStale = false;
+    this.localSpecStale = false;
     this.prevRgba = f.rgba;
     this.prevW = f.w;
     this.prevH = f.h;
@@ -423,19 +476,24 @@ export class PixelMotion {
   }
 
   /**
-   * Tell the sensor where the target is now. The window is re-centred on the next frame, which is why the sensor
-   * keeps the previous frame around: both frames must be looked at through the same window.
+   * Tell the sensor where the target is now. Re-centres the local window once the target drifts far enough from
+   * the window centre, preserving the previous spectrum on small smooth moves.
    */
   setLocal(cx: number, cy: number, bw: number, bh: number, expectedMotion: number) {
     const size = Math.max(bw, bh);
-    // wide enough to hold the target plus the motion it is expected to make, never wider than the frame
-    const half = Math.max(size * 0.9, Math.min(size * 0.9 + expectedMotion * 1.25, 160));
-    const moved = Math.hypot(cx - this.lcx, cy - this.lcy) > half * 0.12 || Math.abs(half - this.lhx) > this.lhx * 0.12;
-    this.lcx = cx;
-    this.lcy = cy;
-    this.lhx = half;
-    this.lhy = half;
-    if (moved) this.pending = true;
+    this.recentPeak = Math.max(this.recentPeak * 0.94, expectedMotion);
+    const motionReach = Math.max(expectedMotion, this.recentPeak);
+    const maxHalf = Math.max(72, Math.min(140, size * 2.6));
+    // wide enough to hold tiny targets comfortably plus peak camera shake without diluting target SNR
+    const half = Math.max(24, size * 1.15, Math.min(size * 1.15 + motionReach * 1.15, maxHalf));
+    const moved = Math.hypot(cx - this.lcx, cy - this.lcy) > Math.max(4, half * 0.16) || Math.abs(half - this.lhx) > this.lhx * 0.22;
+    if (moved || !this.primed) {
+      this.lcx = cx;
+      this.lcy = cy;
+      this.lhx = half;
+      this.lhy = half;
+      this.pending = true;
+    }
   }
 
   /** Measure the motion between the previous frame and this one. */
@@ -450,21 +508,39 @@ export class PixelMotion {
     this.global.scaleY = f.h / GLOBAL_N;
     if (this.globalPending) {
       if (this.prevRgba && this.prevW === f.w && this.prevH === f.h) {
-        sampleRect(this.prevRgba, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.gbuf);
-        this.global.setReference(this.gbuf);
+        sampleRect(this.prevRgba, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.prevGbuf);
+        this.hasPrevGbuf = true;
+        this.globalSpecStale = true;
       } else {
         this.global.reset();
+        this.hasPrevGbuf = false;
+        this.globalSpecStale = false;
       }
       this.globalPending = false;
     }
     sampleRect(rgba, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.gbuf);
-    const g = this.global.update(this.gbuf);
-    if (g) {
-      this.gdx = g.dx;
-      this.gdy = g.dy;
-      this.gOk = g.ok;
-      this.shake = g.ok && Math.hypot(g.dx, g.dy) > Math.max(3, targetSize * 0.22);
+    if (this.hasPrevGbuf && sparseMad(this.gbuf, this.prevGbuf, GLOBAL_N * GLOBAL_N, 5) < 0.0045) {
+      // Scene / camera is static (< 1.15/255 avg diff): zero global FFT cost
+      this.gdx = 0;
+      this.gdy = 0;
+      this.gOk = true;
+      this.shake = false;
+      this.globalSpecStale = true;
+    } else {
+      if (this.globalSpecStale && this.hasPrevGbuf) {
+        this.global.setReference(this.prevGbuf);
+        this.globalSpecStale = false;
+      }
+      const g = this.global.update(this.gbuf);
+      if (g) {
+        this.gdx = g.dx;
+        this.gdy = g.dy;
+        this.gOk = g.ok;
+        this.shake = g.ok && Math.hypot(g.dx, g.dy) > Math.max(3, targetSize * 0.22);
+      }
     }
+    this.prevGbuf.set(this.gbuf);
+    this.hasPrevGbuf = true;
 
     // ── target motion: a window around the target at 32×32 ──
     if (!this.primed) {
@@ -476,24 +552,39 @@ export class PixelMotion {
     this.local.scaleX = scaleX;
     this.local.scaleY = scaleY;
     if (this.pending) {
-      // the window moved: re-take the reference from the previous frame through the new window
       if (this.prevRgba && this.prevW === f.w && this.prevH === f.h) {
-        sampleRect(this.prevRgba, f.w, f.h, this.lcx, this.lcy, this.lhx, this.lhy, LOCAL_N, this.lbuf);
-        this.local.setReference(this.lbuf);
+        sampleRect(this.prevRgba, f.w, f.h, this.lcx, this.lcy, this.lhx, this.lhy, LOCAL_N, this.prevLbuf);
+        this.hasPrevLbuf = true;
+        this.localSpecStale = true;
       } else {
         this.local.reset();
+        this.hasPrevLbuf = false;
+        this.localSpecStale = false;
       }
       this.pending = false;
     }
     sampleRect(rgba, f.w, f.h, this.lcx, this.lcy, this.lhx, this.lhy, LOCAL_N, this.lbuf);
-    const l = this.local.update(this.lbuf);
-    if (l) {
-      this.ldx = l.dx;
-      this.ldy = l.dy;
-      this.lOk = l.ok;
+    if (this.hasPrevLbuf && sparseMad(this.lbuf, this.prevLbuf, LOCAL_N * LOCAL_N, 4) < 0.005) {
+      this.ldx = 0;
+      this.ldy = 0;
+      this.lOk = true;
+      this.localSpecStale = true;
     } else {
-      this.lOk = false;
+      if (this.localSpecStale && this.hasPrevLbuf) {
+        this.local.setReference(this.prevLbuf);
+        this.localSpecStale = false;
+      }
+      const l = this.local.update(this.lbuf);
+      if (l) {
+        this.ldx = l.dx;
+        this.ldy = l.dy;
+        this.lOk = l.ok;
+      } else {
+        this.lOk = false;
+      }
     }
+    this.prevLbuf.set(this.lbuf);
+    this.hasPrevLbuf = true;
     this.prevRgba = rgba;
     this.prevW = f.w;
     this.prevH = f.h;

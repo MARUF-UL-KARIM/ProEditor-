@@ -353,34 +353,78 @@ export function detectEntitiesROI(kind: SemanticKind, frame: ImageData, aspect: 
   const dst = roiCropBuf.data;
 
   for (let j = 0; j < outPx; j++) {
-    const sy = Math.round(y0 + (j + 0.5) * step);
+    const sy = y0 + (j + 0.5) * step - 0.5;
     const dstRow = j * outPx;
-    if (sy < 0 || sy >= h) {
+    if (sy < 0 || sy >= h - 1) {
+      const cy = Math.round(sy);
+      if (cy < 0 || cy >= h) {
+        for (let i = 0; i < outPx; i++) {
+          const dp = (dstRow + i) << 2;
+          dst[dp] = 16;
+          dst[dp + 1] = 16;
+          dst[dp + 2] = 16;
+          dst[dp + 3] = 255;
+        }
+        continue;
+      }
+      const srcRow = cy * w;
       for (let i = 0; i < outPx; i++) {
+        const cx = Math.round(x0 + (i + 0.5) * step - 0.5);
         const dp = (dstRow + i) << 2;
-        dst[dp] = 16;
-        dst[dp + 1] = 16;
-        dst[dp + 2] = 16;
-        dst[dp + 3] = 255;
+        if (cx < 0 || cx >= w) {
+          dst[dp] = 16;
+          dst[dp + 1] = 16;
+          dst[dp + 2] = 16;
+          dst[dp + 3] = 255;
+        } else {
+          const sp = (srcRow + cx) << 2;
+          dst[dp] = src[sp];
+          dst[dp + 1] = src[sp + 1];
+          dst[dp + 2] = src[sp + 2];
+          dst[dp + 3] = 255;
+        }
       }
       continue;
     }
-    const srcRow = sy * w;
+    const yi = sy | 0;
+    const fy = sy - yi;
+    const omfy = 1 - fy;
+    const r0 = yi * w;
+    const r1 = (yi + 1) * w;
     for (let i = 0; i < outPx; i++) {
-      const sx = Math.round(x0 + (i + 0.5) * step);
+      const sx = x0 + (i + 0.5) * step - 0.5;
       const dp = (dstRow + i) << 2;
-      if (sx < 0 || sx >= w) {
-        dst[dp] = 16;
-        dst[dp + 1] = 16;
-        dst[dp + 2] = 16;
-        dst[dp + 3] = 255;
-      } else {
-        const sp = (srcRow + sx) << 2;
-        dst[dp] = src[sp];
-        dst[dp + 1] = src[sp + 1];
-        dst[dp + 2] = src[sp + 2];
-        dst[dp + 3] = 255;
+      if (sx < 0 || sx >= w - 1) {
+        const cx = Math.round(sx);
+        if (cx < 0 || cx >= w) {
+          dst[dp] = 16;
+          dst[dp + 1] = 16;
+          dst[dp + 2] = 16;
+          dst[dp + 3] = 255;
+        } else {
+          const sp = (r0 + cx) << 2;
+          dst[dp] = src[sp];
+          dst[dp + 1] = src[sp + 1];
+          dst[dp + 2] = src[sp + 2];
+          dst[dp + 3] = 255;
+        }
+        continue;
       }
+      const xi = sx | 0;
+      const fx = sx - xi;
+      const omfx = 1 - fx;
+      const p00 = (r0 + xi) << 2;
+      const p01 = p00 + 4;
+      const p10 = (r1 + xi) << 2;
+      const p11 = p10 + 4;
+      const w00 = omfx * omfy;
+      const w01 = fx * omfy;
+      const w10 = omfx * fy;
+      const w11 = fx * fy;
+      dst[dp] = src[p00] * w00 + src[p01] * w01 + src[p10] * w10 + src[p11] * w11;
+      dst[dp + 1] = src[p00 + 1] * w00 + src[p01 + 1] * w01 + src[p10 + 1] * w10 + src[p11 + 1] * w11;
+      dst[dp + 2] = src[p00 + 2] * w00 + src[p01 + 2] * w01 + src[p10 + 2] * w10 + src[p11 + 2] * w11;
+      dst[dp + 3] = 255;
     }
   }
 
@@ -459,11 +503,11 @@ export class SemanticTracker {
   // Motion prediction, pixel-level camera shake / blur bridging, and jitter-free OneEuro smoothing
   private pixels = new PixelMotion();
   private kalman = new MotionKalman();
-  private fQ = Array.from({ length: 8 }, () => new OneEuro(2.6, 0.36, 8.0));
-  private fPtX = new OneEuro(2.8, 0.42, 8.0);
-  private fPtY = new OneEuro(2.8, 0.42, 8.0);
-  private fYaw = new OneEuro(2.4, 0.2, 5.0);
-  private fPitch = new OneEuro(2.4, 0.2, 5.0);
+  private fQ = Array.from({ length: 8 }, () => new OneEuro(1.6, 0.65, 6.0));
+  private fPtX = new OneEuro(1.6, 0.65, 6.0);
+  private fPtY = new OneEuro(1.6, 0.65, 6.0);
+  private fYaw = new OneEuro(1.4, 0.12, 4.0);
+  private fPitch = new OneEuro(1.4, 0.12, 4.0);
   private lmFilters: { fx: OneEuro; fy: OneEuro; sx: number; sy: number }[];
   private smoothPtX = 0;
   private smoothPtY = 0;
@@ -478,7 +522,7 @@ export class SemanticTracker {
     this.mode = mode;
     this.def = LANDMARKS[kind].find((l) => l.id === landmark) ?? LANDMARKS[kind][0];
     this.a = aspect;
-    this.lmFilters = LANDMARKS[kind].map(() => ({ fx: new OneEuro(2.8, 0.42, 8.0), fy: new OneEuro(2.8, 0.42, 8.0), sx: 0, sy: 0 }));
+    this.lmFilters = LANDMARKS[kind].map(() => ({ fx: new OneEuro(1.6, 0.65, 6.0), fy: new OneEuro(1.6, 0.65, 6.0), sx: 0, sy: 0 }));
   }
 
   private toPx(e: SemanticEntity): Float64Array {
@@ -708,13 +752,13 @@ export class SemanticTracker {
       }
     }
 
-    // OneEuro smoothing (instant snap on large camera/fast jumps so smoothing never introduces lag!)
-    const fastJump = frame ? Math.hypot((e.cx - this.cx) * this.fw, (e.cy - this.cy) * this.fh) > 10 : false;
+    // Smooth OneEuro filtering (only snap on genuine scene-cut teleports so landmark dots never pop or stair-step)
+    const fastJump = frame ? Math.hypot((e.cx - this.cx) * this.fw, (e.cy - this.cy) * this.fh) > Math.max(36, this.size * this.fh * 0.65) : false;
     const marks = LANDMARKS[this.kind];
     marks.forEach((m, k) => {
       const [rx, ry] = landmarkPoint(e, m);
       const lf = this.lmFilters[k];
-      const dz = frame ? Math.hypot((rx - lf.sx) * this.fw, (ry - lf.sy) * this.fh) < 0.25 : false;
+      const dz = frame ? Math.hypot((rx - lf.sx) * this.fw, (ry - lf.sy) * this.fh) < 0.08 : false;
       if (wasSearching || fastJump) {
         lf.sx = rx;
         lf.sy = ry;
@@ -729,7 +773,7 @@ export class SemanticTracker {
     let quad: number[];
     let smoothedEntityQuad: number[] = e.quad.slice();
     if (this.mode === 'points') {
-      const deadzone = frame ? Math.hypot((rawPtX - this.smoothPtX) * this.fw, (rawPtY - this.smoothPtY) * this.fh) < 0.25 : false;
+      const deadzone = frame ? Math.hypot((rawPtX - this.smoothPtX) * this.fw, (rawPtY - this.smoothPtY) * this.fh) < 0.08 : false;
       if (wasSearching || fastJump) {
         this.smoothPtX = rawPtX;
         this.smoothPtY = rawPtY;

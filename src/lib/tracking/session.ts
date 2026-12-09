@@ -11,9 +11,10 @@ import { engine } from '../engine';
 import { runtime } from '../runtime';
 import { ensureSegmenter, segmentStill, segmenterState } from '../segmenter';
 import { getState } from '../store';
+import { once } from '../util';
 import { disposeTracker, initTracker, stepTracker, warmObjectTracker, type MaskPayload, type StepResult } from './client';
 import { sampleEdgePreview } from './edgePreview';
-import { openFrameSource, type FrameSource } from './frames';
+import { analysisSize, openFrameSource, snapshotVideoFrame, type FrameAlign, type FrameSource } from './frames';
 import { quadCx, quadCy, quadSize } from './math';
 import { absorbLockDraft } from './lock';
 import { addSegment, DEFAULT_ADJUST, makeSegment, segEnd, segmentAt, segStart } from './motion';
@@ -148,7 +149,24 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
   let useMask = settings.mask !== 'none' && !semantic;
 
   let activeSettings = settings;
+  let align: FrameAlign | undefined;
   try {
+    if (!run.from && !clip.reversed) {
+      const previewEl = engine.videoFor(clipId);
+      if (previewEl) {
+        if (previewEl.seeking) await once(previewEl, ['seeked', 'error'], 1200);
+        if (previewEl.readyState < 2) await once(previewEl, ['loadeddata', 'canplay', 'seeked', 'error'], 800);
+        const { w: anaW, h: anaH } = analysisSize(asset, settings.resolution);
+        const snap = snapshotVideoFrame(previewEl, anaW, anaH);
+        if (snap) {
+          const ct = previewEl.currentTime;
+          const aroundSec = Number.isFinite(ct) && ct >= 0 && Math.abs(ct - srcStart) < 1.5 ? ct : srcStart;
+          const rw = Math.max(region[0], region[2], region[4], region[6]) - Math.min(region[0], region[2], region[4], region[6]);
+          const rh = Math.max(region[1], region[3], region[5], region[7]) - Math.min(region[1], region[3], region[5], region[7]);
+          align = { ref: snap, aroundSec, anchorSec: srcStart, roi: [quadCx(region), quadCy(region), rw || quadSize(region, aspect), rh || quadSize(region, aspect)] };
+        }
+      }
+    }
     let warmStrongPromise: Promise<void> | null = null;
     if (semantic) {
       ui.patch({ status: 'Loading the landmark model…' });
@@ -174,7 +192,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
       }
     }
     ui.patch({ status: 'Opening the clip…' });
-    source = await openFrameSource(asset, srcStart, settings.resolution);
+    source = await openFrameSource(asset, srcStart, settings.resolution, align);
     if (warmStrongPromise) await warmStrongPromise;
     const t0 = await source.next();
     if (t0 === null) throw new Error('No frames could be read from this clip');
@@ -361,7 +379,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
         let fbSource: FrameSource | null = null;
         try {
           ui.patch({ phase: 'analyzing', status: 'Normal tracking (no edges)…', progress: 0 });
-          fbSource = await openFrameSource(asset, srcStart, settings.resolution);
+          fbSource = await openFrameSource(asset, srcStart, settings.resolution, align);
           const t0 = await fbSource.next();
           if (t0 === null) throw new Error('No frames could be read from this clip');
           fbSource.syncCanvas?.();

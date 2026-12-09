@@ -175,11 +175,11 @@ export class PointTracker {
   private rawCx = 0;
   private rawCy = 0;
   private lastRawTh = 0;
-  private fCx = new OneEuro(2.8, 0.34, 8.0);
-  private fCy = new OneEuro(2.8, 0.34, 8.0);
-  private fLogS = new OneEuro(1.8, 0.08, 5.0);
-  private fTh = new OneEuro(2.0, 0.1, 5.0);
-  private fQuad = Array.from({ length: 8 }, () => new OneEuro(2.8, 0.34, 8.0));
+  private fCx = new OneEuro(2.0, 0.48, 7.0);
+  private fCy = new OneEuro(2.0, 0.48, 7.0);
+  private fLogS = new OneEuro(1.5, 0.10, 5.0);
+  private fTh = new OneEuro(1.6, 0.12, 5.0);
+  private fQuad = Array.from({ length: 8 }, () => new OneEuro(2.0, 0.48, 7.0));
   private sCap = 0;
   private sSrcLocal = new Float32Array(0);
   private sGuessLocal = new Float32Array(0);
@@ -851,41 +851,18 @@ export class PointTracker {
         this.fCy.reset(cy);
         this.fLogS.reset(Math.log(Math.max(0.05, rawS)));
         this.fTh.reset(unwrappedTh);
-      } else if (Math.hypot(this.lastCam.dx, this.lastCam.dy) > 6 || Math.hypot(rawCx - prevRawCx, rawCy - prevRawCy) > 12) {
-        this.fCx.reset(rawCx);
-        this.fCy.reset(rawCy);
-        for (let i = 0; i < 4; i++) {
-          const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
-          const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
-          this.motion[i * 2] = rawCx + dx * mc - dy * ms;
-          this.motion[i * 2 + 1] = rawCy + dx * ms + dy * mc;
-        }
       }
 
-      if (Math.hypot(this.lastCam.dx, this.lastCam.dy) > 6 || Math.hypot(rawCx - prevRawCx, rawCy - prevRawCy) > 12) {
-        for (let i = 0; i < 4; i++) {
-          const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
-          const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
-          this.motion[i * 2] = rawCx + dx * mc - dy * ms;
-          this.motion[i * 2 + 1] = rawCy + dx * ms + dy * mc;
-          const rs = o.followSize ? s : 1;
-          const rth = o.followRotation && o.shape !== 'circle' ? th : 0;
-          const rc = Math.cos(rth) * rs, rsn = Math.sin(rth) * rs;
-          this.roi[i * 2] = rawCx + dx * rc - dy * rsn;
-          this.roi[i * 2 + 1] = rawCy + dx * rsn + dy * rc;
-        }
-      } else {
-        const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
-        const rs = o.followSize ? s : 1;
-        const rth = o.followRotation && o.shape !== 'circle' ? th : 0;
-        const rc = Math.cos(rth) * rs, rsn = Math.sin(rth) * rs;
-        for (let i = 0; i < 4; i++) {
-          const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
-          this.motion[i * 2] = cx + dx * mc - dy * ms;
-          this.motion[i * 2 + 1] = cy + dx * ms + dy * mc;
-          this.roi[i * 2] = cx + dx * rc - dy * rsn;
-          this.roi[i * 2 + 1] = cy + dx * rsn + dy * rc;
-        }
+      const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
+      const rs = o.followSize ? s : 1;
+      const rth = o.followRotation && o.shape !== 'circle' ? th : 0;
+      const rc = Math.cos(rth) * rs, rsn = Math.sin(rth) * rs;
+      for (let i = 0; i < 4; i++) {
+        const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
+        this.motion[i * 2] = cx + dx * mc - dy * ms;
+        this.motion[i * 2 + 1] = cy + dx * ms + dy * mc;
+        this.roi[i * 2] = cx + dx * rc - dy * rsn;
+        this.roi[i * 2 + 1] = cy + dx * rsn + dy * rc;
       }
 
       if (wasSearching) {
@@ -911,11 +888,10 @@ export class PointTracker {
       this.updateRegion(m.H, m.abs);
       this.rawCx = quadCx(this.motion);
       this.rawCy = quadCy(this.motion);
-      const fastMove = Math.hypot(this.lastCam.dx, this.lastCam.dy) > 6 || Math.hypot(this.rawCx - prevRawCx, this.rawCy - prevRawCy) > 12;
 
-      if (wasSearching || fastMove) {
+      if (wasSearching) {
         this.resetFilters(this.motion);
-        if (wasSearching) this.predStep = identity();
+        this.predStep = identity();
       } else {
         const stepLoc = localSimilarity(m.H, this.rawCx, this.rawCy);
         if (stepLoc.scale >= 0.85 && stepLoc.scale <= 1.18 && Number.isFinite(m.H[2]) && Number.isFinite(m.H[5])) {

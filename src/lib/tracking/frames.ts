@@ -6,6 +6,17 @@ import type { Asset } from '../../types';
 import { runtime } from '../runtime';
 import { once } from '../util';
 
+export interface FrameAlign {
+  /** Pixel snapshot of the exact preview frame where the user placed the tracker */
+  ref: ImageData;
+  /** Source timestamp reported by the preview video element */
+  aroundSec: number;
+  /** Target tracking timeline start time to anchor sample 0 onto */
+  anchorSec: number;
+  /** Optional normalised target ROI [cx, cy, rw, rh] around the placed + reticle */
+  roi?: [number, number, number, number];
+}
+
 export interface FrameSource {
   w: number;
   h: number;
@@ -19,6 +30,207 @@ export interface FrameSource {
   /** approximate frame interval of the source, seconds */
   frameDuration: number;
   dispose(): void;
+}
+
+let snapCanvas: HTMLCanvasElement | null = null;
+let snapCtx: CanvasRenderingContext2D | null = null;
+
+/** Grab the exact video frame currently painted on screen at analysis resolution (~2 ms, called once at track start). */
+export function snapshotVideoFrame(el: HTMLVideoElement, w: number, h: number): ImageData | null {
+  if (!el || el.readyState < 2 || el.videoWidth <= 0 || el.videoHeight <= 0) return null;
+  try {
+    if (!snapCanvas || snapCanvas.width !== w || snapCanvas.height !== h) {
+      snapCanvas = document.createElement('canvas');
+      snapCanvas.width = w;
+      snapCanvas.height = h;
+      snapCtx = snapCanvas.getContext('2d', { willReadFrequently: true, alpha: false });
+    }
+    if (!snapCtx) return null;
+    snapCtx.globalCompositeOperation = 'copy';
+    snapCtx.imageSmoothingQuality = 'high';
+    snapCtx.drawImage(el, 0, 0, w, h);
+    return snapCtx.getImageData(0, 0, w, h);
+  } catch {
+    return null;
+  }
+}
+
+const G_W = 32;
+const G_H = 18;
+const R_W = 16;
+const R_H = 16;
+
+interface GridSig {
+  luma: Float32Array;
+  meanL: number;
+  cb: Float32Array;
+  cr: Float32Array;
+  sx: Int32Array;
+  sy: Int32Array;
+}
+
+function buildGridSig(img: ImageData, gw: number, gh: number, x0Norm: number, y0Norm: number, x1Norm: number, y1Norm: number): GridSig {
+  const { width: w, height: h, data } = img;
+  const n = gw * gh;
+  const luma = new Float32Array(n);
+  const cb = new Float32Array(n);
+  const cr = new Float32Array(n);
+  const sx = new Int32Array(gw);
+  const sy = new Int32Array(gh);
+  for (let gx = 0; gx < gw; gx++) {
+    const u = x0Norm + ((gx + 0.5) / gw) * (x1Norm - x0Norm);
+    sx[gx] = Math.max(0, Math.min(w - 1, Math.floor(u * w)));
+  }
+  for (let gy = 0; gy < gh; gy++) {
+    const v = y0Norm + ((gy + 0.5) / gh) * (y1Norm - y0Norm);
+    sy[gy] = Math.max(0, Math.min(h - 1, Math.floor(v * h)));
+  }
+  let k = 0;
+  let sumL = 0;
+  for (let gy = 0; gy < gh; gy++) {
+    const row = sy[gy] * w;
+    for (let gx = 0; gx < gw; gx++) {
+      const p = (row + sx[gx]) << 2;
+      const r = data[p];
+      const g = data[p + 1];
+      const b = data[p + 2];
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      luma[k] = l;
+      cb[k] = b - l;
+      cr[k] = r - l;
+      sumL += l;
+      k++;
+    }
+  }
+  return { luma, meanL: sumL / n, cb, cr, sx, sy };
+}
+
+function gridDiff(img: ImageData, ref: GridSig): number {
+  const { width: w, data } = img;
+  const gw = ref.sx.length;
+  const gh = ref.sy.length;
+  const n = gw * gh;
+  let sumL = 0;
+  // First pass: mean luminance at the exact same grid coordinates
+  for (let gy = 0; gy < gh; gy++) {
+    const row = ref.sy[gy] * w;
+    for (let gx = 0; gx < gw; gx++) {
+      const p = (row + ref.sx[gx]) << 2;
+      sumL += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    }
+  }
+  const deltaMean = sumL / n - ref.meanL;
+  let errSum = 0;
+  let k = 0;
+  for (let gy = 0; gy < gh; gy++) {
+    const row = ref.sy[gy] * w;
+    for (let gx = 0; gx < gw; gx++) {
+      const p = (row + ref.sx[gx]) << 2;
+      const r = data[p];
+      const g = data[p + 1];
+      const b = data[p + 2];
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      const dl = Math.abs(l - ref.luma[k] - deltaMean);
+      const dc = Math.abs((b - l) - ref.cb[k]) + Math.abs((r - l) - ref.cr[k]);
+      errSum += dl + 0.25 * dc;
+      k++;
+    }
+  }
+  return errSum / n;
+}
+
+async function wrapAlignedSource(src: FrameSource, align: FrameAlign): Promise<FrameSource> {
+  const gSig = buildGridSig(align.ref, G_W, G_H, 0, 0, 1, 1);
+  let rSig: GridSig | null = null;
+  if (align.roi) {
+    const [cx, cy, rw, rh] = align.roi;
+    const hw = Math.max(0.08, Math.min(0.26, rw * 0.85));
+    const hh = Math.max(0.08, Math.min(0.26, rh * 0.85));
+    const x0 = Math.max(0, Math.min(0.84, cx - hw));
+    const y0 = Math.max(0, Math.min(0.84, cy - hh));
+    const x1 = Math.min(1, Math.max(x0 + 0.12, cx + hw));
+    const y1 = Math.min(1, Math.max(y0 + 0.12, cy + hh));
+    rSig = buildGridSig(align.ref, R_W, R_H, x0, y0, x1, y1);
+  }
+  const minStopT = Math.max(align.aroundSec, align.anchorSec) + 0.08;
+  const maxT = Math.max(align.anchorSec, align.aroundSec) + 0.38;
+  const cand: { t: number; img: ImageData; err: number }[] = [];
+  let bestIdx = 0;
+  let bestScore = Infinity;
+
+  for (let i = 0; i < 96; i++) {
+    const t = await src.next();
+    if (t === null) break;
+    const img = src.read();
+    const gErr = gridDiff(img, gSig);
+    const err = rSig ? 0.45 * gErr + 0.55 * gridDiff(img, rSig) : gErr;
+    const score = err + Math.abs(t - align.aroundSec) * 2.2;
+    cand.push({ t, img, err });
+    if (score < bestScore) {
+      bestScore = score;
+      bestIdx = cand.length - 1;
+    }
+    if (t > maxT) break;
+    // Only allow early break AFTER passing the target timestamp region cleanly
+    if (t >= minStopT && cand[bestIdx].err < 3.5 && cand.length - 1 > bestIdx && err > cand[bestIdx].err * 1.8 + 2.0) break;
+  }
+
+  if (cand.length === 0) return src;
+  const bestT = cand[bestIdx].t;
+  const tShift = Math.abs(align.anchorSec - bestT) <= 1.5 ? align.anchorSec - bestT : 0;
+  const buffered = cand.slice(bestIdx);
+  const ctx = src.canvas.getContext('2d', { willReadFrequently: true, alpha: false })!;
+  let bufCursor = 0;
+  let activeImg: ImageData | null = null;
+  let previewImg: ImageData | null = null;
+  let synced = false;
+
+  return {
+    w: src.w,
+    h: src.h,
+    canvas: src.canvas,
+    get frameDuration() {
+      return src.frameDuration;
+    },
+    async next() {
+      if (bufCursor < buffered.length) {
+        const item = buffered[bufCursor++];
+        activeImg = item.img;
+        previewImg = item.img;
+        synced = false;
+        return item.t + tShift;
+      }
+      activeImg = null;
+      previewImg = null;
+      const t = await src.next();
+      return t === null ? null : t + tShift;
+    },
+    read() {
+      if (activeImg) {
+        const out = activeImg;
+        activeImg = null;
+        previewImg = null;
+        return out;
+      }
+      return src.read();
+    },
+    syncCanvas() {
+      if (previewImg) {
+        if (!synced) {
+          ctx.putImageData(previewImg, 0, 0);
+          synced = true;
+        }
+        return;
+      }
+      src.syncCanvas?.();
+    },
+    dispose() {
+      buffered.length = 0;
+      activeImg = null;
+      previewImg = null;
+      src.dispose();
+    },
+  };
 }
 
 export function analysisSize(asset: Pick<Asset, 'width' | 'height'>, longSide: number): { w: number; h: number } {
@@ -76,8 +288,8 @@ function getSampleCoords(vw: number, vh: number, vx: number, vy: number, rot: nu
   const stepY = rotH / h;
   const maxX = vx + vw - 1;
   const maxY = vy + vh - 1;
-  const dX = stepX > 1.35 ? stepX * 0.25 : 0;
-  const dY = stepY > 1.35 ? stepY * 0.25 : 0;
+  const dX = stepX > 1.85 ? stepX * 0.25 : 0;
+  const dY = stepY > 1.85 ? stepY * 0.25 : 0;
   sampleLutCache.oneTap = dX === 0 && dY === 0;
 
   if (!swapXY) {
@@ -339,7 +551,8 @@ async function openDirectWebCodecsSource(
       track.getFlip(),
       track.getFirstTimestamp(),
     ]);
-    const startTs = Math.max(first, first + startSrc - 1e-3);
+    const exactTs = first + startSrc;
+    const startTs = Math.max(first, exactTs - 1e-3);
     const packetSink = new EncodedPacketSink(track);
     const startPacket = await packetSink.getPacket(startTs, { verifyKeyPackets: true });
     const preRoll = codec === 'avc' || codec === 'hevc' ? 1 : 0;
@@ -452,7 +665,7 @@ async function openDirectWebCodecsSource(
           const prevTs = heldPreTs;
           heldPreFrame = null;
           if (prev) {
-            if (tSec > startTs + 1e-4) {
+            if (tSec - exactTs > 2e-3) {
               pendingConversions++;
               convertChain = convertChain
                 .then(() => convertFrame(prev, prevTs))
@@ -623,7 +836,7 @@ async function openDirectWebCodecsSource(
   }
 }
 
-export async function openFrameSource(asset: Asset, startSrc: number, longSide: number): Promise<FrameSource> {
+export async function openFrameSource(asset: Asset, startSrc: number, longSide: number, align?: FrameAlign): Promise<FrameSource> {
   const rt = runtime.get(asset.id);
   if (!rt) throw new Error('This clip is offline — re-import its media to track it');
   const { w, h } = analysisSize(asset, longSide);
@@ -634,10 +847,12 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
   ctx.globalCompositeOperation = 'copy';
   ctx.imageSmoothingQuality = 'high';
   const readCanvas = () => ctx.getImageData(0, 0, w, h);
+  const openAt = align ? Math.max(0, Math.min(startSrc, align.aroundSec) - 0.35) : startSrc;
 
   // ── Primary path: direct EncodedPacketSink + WebCodecs VideoDecoder (zero full-res GPU surface copy) ──
   try {
-    return await openDirectWebCodecsSource(rt.file, w, h, canvas, ctx, startSrc);
+    const src = await openDirectWebCodecsSource(rt.file, w, h, canvas, ctx, openAt);
+    return align ? await wrapAlignedSource(src, align) : src;
   } catch {
     // Fall back cleanly to VideoSampleSink for exotic streams (e.g. alpha side data / HEVC RASL)
   }
@@ -650,7 +865,7 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
     if (!track || !(await track.canDecode())) throw new Error('cannot decode with WebCodecs');
     const first = await track.getFirstTimestamp();
     const sink = new VideoSampleSink(track);
-    const it = sink.samples(Math.max(first, first + startSrc - 1e-3));
+    const it = sink.samples(Math.max(first, first + openAt - 1e-3));
     let done = false;
     let last = -1;
     let frameDuration = 1 / 30;
@@ -669,7 +884,7 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
       }
     };
 
-    return {
+    const sampleSrc: FrameSource = {
       w,
       h,
       canvas,
@@ -753,6 +968,7 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
         held.dispose();
       },
     };
+    return align ? await wrapAlignedSource(sampleSrc, align) : sampleSrc;
   } catch {
     input?.dispose();
   }
@@ -801,9 +1017,10 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
     host = null;
   };
 
+  const videoTarget = align ? align.aroundSec : startSrc;
   if (hasRvfc) {
-    if (startSrc > 0.02) {
-      el.currentTime = Math.max(0, startSrc - 0.01);
+    if (videoTarget > 0.005 || el.currentTime > 0.005) {
+      el.currentTime = Math.max(0, videoTarget);
       await once(el, ['seeked', 'error'], 4000);
     }
     const capCanvas = document.createElement('canvas');
@@ -825,10 +1042,20 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
     let canvasSynced = false;
     let eof = false;
     let rvfcBlocked = false;
-    let seekCursor = Math.max(0, startSrc) - step;
+    const vidTimeOffset = align ? align.anchorSec - videoTarget : 0;
+    let seekCursor = Math.max(0, videoTarget) - step;
     let lastConsumeAt = performance.now();
     let avgConsumeMs = 45;
     let avgCaptureMs = 18;
+
+    // Capture the exact seeked frame BEFORE calling play() so play() spin-up can never skip Frame 0!
+    if (el.readyState >= 2) {
+      capCtx.drawImage(el, 0, 0, w, h);
+      const initImg = capCtx.getImageData(0, 0, w, h);
+      const initT = align ? align.anchorSec : el.currentTime;
+      queue.push({ t: initT, img: initImg });
+      lastQueued = Math.max(0, el.currentTime);
+    }
 
     const wake = () => {
       const fn = waiter;
@@ -882,12 +1109,13 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
         wake();
         return;
       }
-      if (mt >= startSrc - 1e-3 && mt > lastQueued + 1e-4) {
+      if (mt >= videoTarget - 1e-3 && mt > lastQueued + 1e-4) {
         const c0 = performance.now();
         capCtx.drawImage(el, 0, 0, w, h);
         const img = capCtx.getImageData(0, 0, w, h);
         avgCaptureMs = avgCaptureMs * 0.7 + Math.min(400, performance.now() - c0) * 0.3;
-        queue.push({ t: mt, img });
+        const outT = align ? align.anchorSec + Math.max(0, mt - videoTarget) : mt;
+        queue.push({ t: outT, img });
         lastQueued = mt;
         if (queue.length >= QUEUE_HIGH && !el.paused) el.pause();
         else tuneRate();
@@ -936,7 +1164,7 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
                 if (waiter === finish) waiter = null;
                 if (queue.length === 0 && !eof) {
                   rvfcBlocked = true;
-                  seekCursor = lastDelivered >= 0 ? lastDelivered : Math.max(0, startSrc) - step;
+                  seekCursor = lastDelivered >= 0 ? lastDelivered - vidTimeOffset : Math.max(0, videoTarget) - step;
                 }
                 resolve();
               }, timeoutMs);
@@ -973,8 +1201,8 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
         await once(el, ['seeked', 'error'], 4000);
         ctx.drawImage(el, 0, 0, w, h);
         canvasSynced = true;
-        lastDelivered = seekCursor;
-        return seekCursor;
+        lastDelivered = seekCursor + vidTimeOffset;
+        return lastDelivered;
       },
       read() {
         if (curImg) {

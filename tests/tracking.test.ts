@@ -65,35 +65,70 @@ interface Pose {
   camY?: number;
 }
 
-/** Draw the target at (x, y) with optional camera shake, motion blur, rotation, scale, or occlusion. */
-function render(pose: Pose): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(W * H * 4);
+function makeBg(imgW: number, imgH: number): Uint8ClampedArray {
+  let s = 12345 + imgW;
+  const r = () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+  const b = new Uint8ClampedArray(imgW * imgH * 4);
+  for (let y = 0; y < imgH; y++) {
+    for (let x = 0; x < imgW; x++) {
+      const p = (y * imgW + x) << 2;
+      const n = r() * 26;
+      b[p] = 34 + (x / imgW) * 30 + n;
+      b[p + 1] = 44 + (y / imgH) * 26 + n;
+      b[p + 2] = 58 + n;
+      b[p + 3] = 255;
+    }
+  }
+  for (let k = 0; k < 18; k++) {
+    const x0 = Math.floor(r() * imgW);
+    const y0 = Math.floor(r() * imgH);
+    const w = 20 + Math.floor(r() * 60);
+    const h = 6 + Math.floor(r() * 30);
+    const v = 60 + Math.floor(r() * 60);
+    for (let y = y0; y < Math.min(imgH, y0 + h); y++) {
+      for (let x = x0; x < Math.min(imgW, x0 + w); x++) {
+        const p = (y * imgW + x) << 2;
+        b[p] = v;
+        b[p + 1] = v + 8;
+        b[p + 2] = v + 16;
+      }
+    }
+  }
+  return b;
+}
+
+/** Draw the target of given radius at arbitrary resolution with optional shake, blur, rotation, scale, or occlusion. */
+function renderSize(pose: Pose, baseR: number, imgW: number, imgH: number, bgBuf: Uint8ClampedArray): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(imgW * imgH * 4);
   const cxBg = Math.round(pose.camX ?? 0);
   const cyBg = Math.round(pose.camY ?? 0);
   if (cxBg === 0 && cyBg === 0) {
-    out.set(bg);
+    out.set(bgBuf);
   } else {
-    for (let y = 0; y < H; y++) {
-      let sy = (y - cyBg) % (H * 2 - 2);
-      if (sy < 0) sy += H * 2 - 2;
-      if (sy >= H) sy = H * 2 - 2 - sy;
-      const dstRow = y * W;
-      const srcRow = sy * W;
-      for (let x = 0; x < W; x++) {
-        let sx = (x - cxBg) % (W * 2 - 2);
-        if (sx < 0) sx += W * 2 - 2;
-        if (sx >= W) sx = W * 2 - 2 - sx;
+    for (let y = 0; y < imgH; y++) {
+      let sy = (y - cyBg) % (imgH * 2 - 2);
+      if (sy < 0) sy += imgH * 2 - 2;
+      if (sy >= imgH) sy = imgH * 2 - 2 - sy;
+      const dstRow = y * imgW;
+      const srcRow = sy * imgW;
+      for (let x = 0; x < imgW; x++) {
+        let sx = (x - cxBg) % (imgW * 2 - 2);
+        if (sx < 0) sx += imgW * 2 - 2;
+        if (sx >= imgW) sx = imgW * 2 - 2 - sx;
         const dp = (dstRow + x) << 2;
         const sp = (srcRow + sx) << 2;
-        out[dp] = bg[sp];
-        out[dp + 1] = bg[sp + 1];
-        out[dp + 2] = bg[sp + 2];
+        out[dp] = bgBuf[sp];
+        out[dp + 1] = bgBuf[sp + 1];
+        out[dp + 2] = bgBuf[sp + 2];
         out[dp + 3] = 255;
       }
     }
   }
 
-  const r = 22 * (pose.scale ?? 1);
+  const r = baseR * (pose.scale ?? 1);
   const rot = pose.angle ?? 0;
   const taps = Math.max(1, Math.min(12, Math.round(Math.hypot(pose.bx ?? 0, pose.by ?? 0))));
   for (let t = 0; t < taps; t++) {
@@ -101,8 +136,8 @@ function render(pose: Pose): Uint8ClampedArray {
     const cx = pose.x + (pose.bx ?? 0) * u;
     const cy = pose.y + (pose.by ?? 0) * u;
     const a = 1 / taps;
-    for (let y = Math.max(0, Math.floor(cy - r)); y <= Math.min(H - 1, Math.ceil(cy + r)); y++) {
-      for (let x = Math.max(0, Math.floor(cx - r)); x <= Math.min(W - 1, Math.ceil(cx + r)); x++) {
+    for (let y = Math.max(0, Math.floor(cy - r)); y <= Math.min(imgH - 1, Math.ceil(cy + r)); y++) {
+      for (let x = Math.max(0, Math.floor(cx - r)); x <= Math.min(imgW - 1, Math.ceil(cx + r)); x++) {
         const dx = x - cx;
         const dy = y - cy;
         const d = Math.hypot(dx, dy);
@@ -119,7 +154,7 @@ function render(pose: Pose): Uint8ClampedArray {
           G = 232;
           B = 208;
         }
-        const p = (y * W + x) << 2;
+        const p = (y * imgW + x) << 2;
         out[p] += (R - out[p]) * a;
         out[p + 1] += (G - out[p + 1]) * a;
         out[p + 2] += (B - out[p + 2]) * a;
@@ -127,10 +162,9 @@ function render(pose: Pose): Uint8ClampedArray {
     }
   }
   if (pose.hidden) {
-    // an opaque foreground card slides over the target
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) {
-        const p = (y * W + x) << 2;
+    for (let y = 0; y < imgH; y++) {
+      for (let x = 0; x < imgW; x++) {
+        const p = (y * imgW + x) << 2;
         const n = ((x * 7 + y * 13) % 17) - 8;
         out[p] = 96 + n;
         out[p + 1] = 104 + n;
@@ -141,13 +175,13 @@ function render(pose: Pose): Uint8ClampedArray {
   return out;
 }
 
-const frame = (rgba: Uint8ClampedArray): TrackerFrame => ({ w: W, h: H, gray: new Float32Array(0), pyr: [], rgba, mask: null });
-
 interface Result {
   tracked: number;
   total: number;
   meanErr: number;
   maxErr: number;
+  /** mean consecutive error jitter (|e_i - e_{i-1}|) across contiguous locked frames */
+  jitter: number;
   /** frames the tracker claimed a lock while being clearly wrong */
   wrong: number;
   /** frames between the target coming back and the tracker locking on again correctly (null = never) */
@@ -155,34 +189,58 @@ interface Result {
   msPerFrame: number;
 }
 
-async function run(name: string, make: () => { init(f: TrackerFrame, q: number[]): string | null | Promise<string | null>; step(f: TrackerFrame): StepOut | Promise<StepOut>; initialPoints?(): Float32Array }, poses: Pose[], quad: number[], gapFrom: number, gapTo: number): Promise<Result> {
+async function run(name: string, make: () => { init(f: TrackerFrame, q: number[]): string | null | Promise<string | null>; step(f: TrackerFrame): StepOut | Promise<StepOut>; initialPoints?(): Float32Array }, poses: Pose[], quad: number[], gapFrom: number, gapTo: number, radius = 22, imgW = W, imgH = H, bgBuf = bg): Promise<Result> {
   const tr = make();
-  const err = await tr.init(frame(render(poses[0])), quad);
+  const frameAt = (p: Pose): TrackerFrame => ({ w: imgW, h: imgH, gray: new Float32Array(0), pyr: [], rgba: renderSize(p, radius, imgW, imgH, bgBuf), mask: null });
+  const err = await tr.init(frameAt(poses[0]), quad);
   if (err) throw new Error(`${name}: init failed (${err})`);
   let tracked = 0;
   let sum = 0;
   let max = 0;
+  let jitSum = 0;
+  let jitCount = 0;
+  let prevErr: number | null = null;
   let wrong = 0;
   let reacquire: number | null = null;
+  const wrongThr = Math.max(4.5, radius * 0.54);
   const t0 = performance.now();
   for (let i = 1; i < poses.length; i++) {
-    const out = await tr.step(frame(render(poses[i])));
-    const inside = poses[i].x > 0 && poses[i].x < W && poses[i].y > 0 && poses[i].y < H && !poses[i].hidden;
+    const out = await tr.step(frameAt(poses[i]));
+    const inside = poses[i].x > 0 && poses[i].x < imgW && poses[i].y > 0 && poses[i].y < imgH && !poses[i].hidden;
     if (out.state === 0 && !out.lost) {
       tracked++;
       if (inside) {
         const e = Math.hypot(quadCx(out.quad) - poses[i].x, quadCy(out.quad) - poses[i].y);
         sum += e;
         if (e > max) max = e;
-        if (e > 12) wrong++;
-        if (i > gapTo && reacquire === null && e <= 8) reacquire = i - gapTo;
+        if (e > wrongThr) wrong++;
+        if (prevErr !== null) {
+          jitSum += Math.abs(e - prevErr);
+          jitCount++;
+        }
+        prevErr = e;
+        if (i > gapTo && reacquire === null && e <= Math.max(4, radius * 0.36)) reacquire = i - gapTo;
+      } else {
+        prevErr = null;
       }
+    } else {
+      prevErr = null;
     }
   }
   const ms = (performance.now() - t0) / Math.max(1, poses.length - 1);
-  const res = { tracked, total: poses.length - 1, meanErr: tracked ? sum / tracked : NaN, maxErr: max, wrong, reacquire, msPerFrame: ms };
+  const fps = 1000 / Math.max(0.1, ms);
+  const res = {
+    tracked,
+    total: poses.length - 1,
+    meanErr: tracked ? sum / tracked : NaN,
+    maxErr: max,
+    jitter: jitCount ? jitSum / jitCount : 0,
+    wrong,
+    reacquire,
+    msPerFrame: ms,
+  };
   console.log(
-    `${name.padEnd(30)} locked ${String(res.tracked).padStart(3)}/${res.total}  mean err ${res.meanErr.toFixed(2)}px  max ${res.maxErr.toFixed(1)}px  wrong locks ${String(res.wrong).padStart(3)}  re-detect ${res.reacquire === null ? 'never' : `${res.reacquire}f`}  ${ms.toFixed(1)} ms/frame`,
+    `${name.padEnd(30)} locked ${String(res.tracked).padStart(3)}/${res.total}  mean ${res.meanErr.toFixed(2)}px  jit ${res.jitter.toFixed(2)}px  max ${res.maxErr.toFixed(1)}px  wrong ${String(res.wrong).padStart(3)}  re-detect ${res.reacquire === null ? 'never' : `${res.reacquire}f`}  ${ms.toFixed(1)}ms (${fps.toFixed(0)}fps)`,
   );
   return res;
 }
@@ -327,6 +385,33 @@ async function main() {
     await run('shaky + fast blurred object', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), shakyFast, Q(shakyFast[0]), 0, 0);
     await run('leaves the picture and returns', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), leaveAndReturn, Q(leaveAndReturn[0]), 62, 82);
     await run('goes behind something', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), occluded, Q(occluded[0]), 45, 62);
+
+    // 960x540 tiny target glue & >20 FPS validation
+    const HW = 960;
+    const HH = 540;
+    const bgHi = makeBg(HW, HH);
+    const tinyStatic: Pose[] = Array.from({ length: 40 }, () => ({ x: 480, y: 270 }));
+    const tinySmooth: Pose[] = Array.from({ length: 60 }, (_, i) => ({ x: 480 + Math.sin(i / 8) * 140, y: 270 + Math.cos(i / 10) * 90 }));
+    const tinyShaky: Pose[] = Array.from({ length: 60 }, (_, i) => {
+      const camX = i === 0 ? 0 : Math.sin(i * 1.9) * 34 + Math.cos(i * 0.7) * 16;
+      const camY = i === 0 ? 0 : Math.cos(i * 2.1) * 24 + Math.sin(i * 0.9) * 12;
+      const wx = 480 + Math.sin(i / 9) * 80;
+      const wy = 270 + Math.cos(i / 11) * 50;
+      return { x: wx + camX, y: wy + camY, camX, camY };
+    });
+    const Q12 = (p: Pose) => rectQuad(p.x, p.y, 12, 12, 0);
+    const Q16 = (p: Pose) => rectQuad(p.x, p.y, 16, 16, 0);
+
+    console.log(`\n== 960x540 Tiny Target (12px & 16px) NanoTracker ==`);
+    const rStatic12 = await run('540p 12px static hold', nano, tinyStatic, Q12(tinyStatic[0]), 0, 0, 6, HW, HH, bgHi);
+    const rSmooth12 = await run('540p 12px smooth', nano, tinySmooth, Q12(tinySmooth[0]), 0, 0, 6, HW, HH, bgHi);
+    const rShaky12 = await run('540p 12px shaky', nano, tinyShaky, Q12(tinyShaky[0]), 0, 0, 6, HW, HH, bgHi);
+    const rShaky16 = await run('540p 16px shaky', nano, tinyShaky, Q16(tinyShaky[0]), 0, 0, 8, HW, HH, bgHi);
+
+    if (rStatic12.meanErr > 0.05 || rStatic12.jitter > 0.05) throw new Error(`Static lock regression: mean=${rStatic12.meanErr}, jit=${rStatic12.jitter}`);
+    if (rSmooth12.meanErr > 1.5 || rSmooth12.wrong > 0 || rSmooth12.msPerFrame >= 50) throw new Error(`Smooth 12px failed speed/accuracy SLA: ${JSON.stringify(rSmooth12)}`);
+    if (rShaky12.meanErr > 2.0 || rShaky12.jitter > 1.5 || rShaky12.wrong > 0 || rShaky12.msPerFrame >= 50) throw new Error(`Shaky 12px failed glue/speed SLA: ${JSON.stringify(rShaky12)}`);
+    if (rShaky16.meanErr > 2.0 || rShaky16.jitter > 1.5 || rShaky16.wrong > 0 || rShaky16.msPerFrame >= 50) throw new Error(`Shaky 16px failed glue/speed SLA: ${JSON.stringify(rShaky16)}`);
   }
   console.log('');
   void quadSize;

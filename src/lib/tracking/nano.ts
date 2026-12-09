@@ -193,6 +193,8 @@ export class NanoTracker {
   private h0 = 0;
   private lastGoodX = 0;
   private lastGoodY = 0;
+  private lostVx = 0;
+  private lostVy = 0;
 
   // Self-bias calibrated once on frame 0 to eliminate initial sub-cell offset drift
   private biasX = 0;
@@ -219,10 +221,10 @@ export class NanoTracker {
   private lastRelockFrame = -99;
   private lastDecode = { cx: 0, cy: 0, scaleZ: 1, idx: 0 };
 
-  private fx = new OneEuro(1.8, 0.80, 8.0);
-  private fy = new OneEuro(1.8, 0.80, 8.0);
-  private fw = new OneEuro(1.2, 0.10, 4.0);
-  private fh = new OneEuro(1.2, 0.10, 4.0);
+  private fx = new OneEuro(2.8, 0.72, 7.0);
+  private fy = new OneEuro(2.8, 0.72, 7.0);
+  private fw = new OneEuro(0.45, 0.04, 3.0);
+  private fh = new OneEuro(0.45, 0.04, 3.0);
 
   // Zero-drift inner patch lock & universal appearance descriptor
   private patchPrev = new Float32Array(PATCH_LEN);
@@ -481,12 +483,17 @@ export class NanoTracker {
     return n ? sum / n / 512 : 0;
   }
 
-  /** 0 = as crisp as on the first frame, 1 = heavily blurred (motion blur, defocus). */
-  private blurAt(f: TrackerFrame): number {
+  /** 0 = as crisp as on the first frame, 1 = heavily blurred (motion blur, defocus) at `(cx, cy)`. */
+  private blurAtPos(f: TrackerFrame, cx: number, cy: number): number {
     if (this.sharpRef < 0.4) return 0;
-    const now = this.sharpnessAt(f, this.rawPx, this.rawPy);
+    const now = this.sharpnessAt(f, cx, cy);
     const b = 1 - now / this.sharpRef;
     return b < 0 ? 0 : b > 1 ? 1 : b;
+  }
+
+  /** 0 = as crisp as on the first frame, 1 = heavily blurred (motion blur, defocus). */
+  private blurAt(f: TrackerFrame): number {
+    return this.blurAtPos(f, this.rawPx, this.rawPy);
   }
 
   /** Score the gallery at a candidate position without touching any tracker state (confirms a re-detection). */
@@ -621,11 +628,11 @@ export class NanoTracker {
         const p01 = p00 + 4;
         const p10 = p00 + rowStride;
         const p11 = p10 + 4;
-        const g00 = 0.299 * rgba[p00] + 0.587 * rgba[p00 + 1] + 0.114 * rgba[p00 + 2];
-        const g01 = 0.299 * rgba[p01] + 0.587 * rgba[p01 + 1] + 0.114 * rgba[p01 + 2];
-        const g10 = 0.299 * rgba[p10] + 0.587 * rgba[p10 + 1] + 0.114 * rgba[p10 + 2];
-        const g11 = 0.299 * rgba[p11] + 0.587 * rgba[p11 + 1] + 0.114 * rgba[p11 + 2];
-        out[idx++] = (g00 * omfx + g01 * fx) * omfy + (g10 * omfx + g11 * fx) * fy;
+        const g00 = 77 * rgba[p00] + 150 * rgba[p00 + 1] + 29 * rgba[p00 + 2];
+        const g01 = 77 * rgba[p01] + 150 * rgba[p01 + 1] + 29 * rgba[p01 + 2];
+        const g10 = 77 * rgba[p10] + 150 * rgba[p10 + 1] + 29 * rgba[p10 + 2];
+        const g11 = 77 * rgba[p11] + 150 * rgba[p11 + 1] + 29 * rgba[p11 + 2];
+        out[idx++] = ((g00 * omfx + g01 * fx) * omfy + (g10 * omfx + g11 * fx) * fy) * 0.00390625;
       }
     }
   }
@@ -764,6 +771,8 @@ export class NanoTracker {
     this.relVy = 0;
     this.relAx = 0;
     this.relAy = 0;
+    this.lostVx = 0;
+    this.lostVy = 0;
     this.searching = 0;
     this.frameNo = 0;
     this.tileCursor = 0;
@@ -911,25 +920,8 @@ export class NanoTracker {
       penSum = this.cellPen[bestIdx];
     }
 
-    let mx = bx / wSum;
-    let my = by / wSum;
-    if (c0 > 0 && c0 < SCORE - 1) {
-      const sL = this.cellScore[bestIdx - 1], sC = bestScore, sR = this.cellScore[bestIdx + 1];
-      const den = sL - 2 * sC + sR;
-      if (den < -1e-4) {
-        const shift = Math.max(-0.35, Math.min(0.35, (0.5 * (sL - sR)) / den));
-        mx += shift * STRIDE * 0.22;
-      }
-    }
-    if (r0 > 0 && r0 < SCORE - 1) {
-      const sU = this.cellScore[bestIdx - SCORE], sC = bestScore, sD = this.cellScore[bestIdx + SCORE];
-      const den = sU - 2 * sC + sD;
-      if (den < -1e-4) {
-        const shift = Math.max(-0.35, Math.min(0.35, (0.5 * (sU - sD)) / den));
-        my += shift * STRIDE * 0.22;
-      }
-    }
-
+    const mx = bx / wSum;
+    const my = by / wSum;
     const mw = bw / wSum;
     const mh = bh / wSum;
     const mPen = penSum / wSum;
@@ -940,9 +932,11 @@ export class NanoTracker {
     this.lastDecode.idx = bestIdx;
     const nx = cx + (mx - INSTANCE * 0.5) / scaleZ;
     const ny = cy + (my - INSTANCE * 0.5) / scaleZ;
-    const lr = mPen * bestScore * LR;
-    const nw = (mw / scaleZ) * lr + (1 - lr) * this.rawTw;
-    const nh = (mh / scaleZ) * lr + (1 - lr) * this.rawTh;
+    const lr = mPen * bestScore * (Math.max(this.rawTw, this.rawTh) < 32 ? 0.22 : LR);
+    const rwRaw = (mw / scaleZ) * lr + (1 - lr) * this.rawTw;
+    const rhRaw = (mh / scaleZ) * lr + (1 - lr) * this.rawTh;
+    const nw = bestScore < 0.85 ? Math.max(this.rawTw * 0.9, Math.min(this.rawTw * 1.11, rwRaw)) : rwRaw;
+    const nh = bestScore < 0.85 ? Math.max(this.rawTh * 0.9, Math.min(this.rawTh * 1.11, rhRaw)) : rhRaw;
     return { score: bestScore, psr: bestScore - secondPeak, x: nx, y: ny, w: nw, h: nh, pen: mPen };
   }
 
@@ -982,12 +976,13 @@ export class NanoTracker {
     let bestHit = await this.runHeadOnView(0, xf, winCx, winCy, scaleZ, windowInfluence);
     let bestViewIdx = 0;
 
-    // If anchor alone is strongly confident, or frame is blurred (where crisp gallery views fail equally), skip extra head calls
-    if (bestHit.score >= 0.60 || this.gallery.length <= 1 || !checkAllOnSoft || (this.blur >= 0.38 && this.searching === 0)) {
+    // If anchor alone is confident, or frame is blurred (where crisp gallery views fail equally), skip extra head calls
+    const softCut = this.searching > 0 ? 0.62 : 0.46;
+    if (bestHit.score >= softCut || this.gallery.length <= 1 || !checkAllOnSoft || (this.blur >= 0.38 && this.searching === 0)) {
       return { hit: bestHit, viewIdx: 0 };
     }
 
-    // Check up to 3 alternative viewpoint exemplars on the ALREADY computed xf (~7ms per head call)
+    // Check up to 3 alternative viewpoint exemplars on the ALREADY computed xf
     const tried = new Set<number>([0]);
     const candidates: number[] = [];
     if (this.activeViewIdx > 0 && this.activeViewIdx < this.gallery.length) {
@@ -1007,7 +1002,7 @@ export class NanoTracker {
       if (h.score > bestHit.score + 0.03) {
         bestHit = h;
         bestViewIdx = vIdx;
-        if (bestHit.score >= 0.78) break;
+        if (bestHit.score >= 0.68) break;
       }
     }
 
@@ -1062,23 +1057,42 @@ export class NanoTracker {
     const jump = Math.hypot(hit.x - this.rawPx, hit.y - this.rawPy);
     const bigJump = jump > Math.max(this.rawTw, this.rawTh) * 1.45;
 
-    // Sharp/normal target: fine appearance + PSR gates
+    // Sharp/normal target: fine appearance + PSR gates + structure check for tiny/ambiguous targets
+    const candBlur = this.blurAtPos(f, hit.x, hit.y);
+    const effBlur = Math.min(this.blur, candBlur);
     if (hSim >= 0.26 || (hSim >= 0.14 && hit.score >= 0.96)) {
       if (hit.psr < 0.045 && hSim < 0.42 && hit.score < 0.90) return false;
-      if (bigJump) {
-        const anc = this.blur > 0.22
-          ? this.blurAnchorSimAt(f, hit.x, hit.y, hit.w, hit.h, hit.x - this.rawPx || this.vx, hit.y - this.rawPy || this.vy)
+      if ((bigJump || hSim < 0.45) && hit.psr < 0.032) return false;
+      const small = Math.max(this.rawTw, this.rawTh) < 36;
+      const crispRotated = hit.score >= 0.95 && hit.psr >= 0.50 && hSim >= 0.76 && candBlur < 0.25;
+      if (!crispRotated && (bigJump || ((small || hit.score < 0.90) && hSim < 0.56))) {
+        if (small && bigJump && candBlur > 0.58 && hSim < 0.45) return false;
+        if (effBlur > 0.22 && this.histSimCoarseAt(f, hit.x, hit.y, hit.w, hit.h) < (bigJump ? 0.64 : 0.62)) return false;
+        const bdx = hit.x - this.rawPx || this.vx;
+        const bdy = hit.y - this.rawPy || this.vy;
+        const bMag = Math.hypot(bdx, bdy);
+        const maxSmear = Math.max(6, Math.max(hit.w, hit.h) * (small ? 0.55 : 1.0));
+        const sScale = bMag > maxSmear ? maxSmear / bMag : 1;
+        const anc = effBlur > 0.22
+          ? this.blurAnchorSimAt(f, hit.x, hit.y, hit.w, hit.h, bdx * sScale, bdy * sScale)
           : this.anchorSimAt(f, hit.x, hit.y, hit.w, hit.h);
-        if (anc < 0.25) return false;
+        const structSim = effBlur <= 0.22 && this.hasPatchPrev ? Math.max(anc, this.patchStats(this.patchPrev, this.patchTemp).zncc) : anc;
+        const minAnc = bigJump ? (effBlur > 0.22 && small ? 0.42 : 0.25) : small ? (effBlur > 0.22 ? 0.30 : 0.18) : 0.12;
+        if (structSim < minAnc) return false;
       }
       return true;
     }
 
     // Blurred target: fine colour bins smeared, so validate with coarse colour + directional motion-blurred anchor
-    if (this.blur > 0.22 && hit.score >= 0.45 && hit.psr >= 0.12) {
+    if (effBlur > 0.22 && candBlur < 0.72 && hit.score >= 0.45 && hit.psr >= 0.12) {
       const cSim = this.histSimCoarseAt(f, hit.x, hit.y, hit.w, hit.h);
-      if (cSim >= 0.48) {
-        const bAnc = this.blurAnchorSimAt(f, hit.x, hit.y, hit.w, hit.h, hit.x - this.rawPx || this.vx, hit.y - this.rawPy || this.vy);
+      if (cSim >= 0.58) {
+        const bdx = hit.x - this.rawPx || this.vx;
+        const bdy = hit.y - this.rawPy || this.vy;
+        const bMag = Math.hypot(bdx, bdy);
+        const maxSmear = Math.max(10, Math.max(hit.w, hit.h) * 0.90);
+        const sScale = bMag > maxSmear ? maxSmear / bMag : 1;
+        const bAnc = this.blurAnchorSimAt(f, hit.x, hit.y, hit.w, hit.h, bdx * sScale, bdy * sScale);
         if (bAnc >= (bigJump ? 0.26 : 0.20)) return true;
       }
     }
@@ -1123,7 +1137,7 @@ export class NanoTracker {
         bestQuality = quality;
         bestHit = res.hit;
         bestViewIdx = res.viewIdx;
-        if (res.hit.score >= 0.72 && hSim >= 0.45) break;
+        if (res.hit.score >= 0.56 && res.hit.psr >= 0.08 && hSim >= 0.36) break;
       }
     }
     return { hit: bestHit, viewIdx: bestViewIdx, quality: bestQuality };
@@ -1134,8 +1148,8 @@ export class NanoTracker {
     this.updateLumaGrid(f);
     const bw = Math.max(8, this.rawTw);
     const bh = Math.max(8, this.rawTh);
-    const stepX = Math.max(10, Math.round(bw * 0.48));
-    const stepY = Math.max(10, Math.round(bh * 0.48));
+    const stepX = Math.max(8, Math.round(bw * 0.48));
+    const stepY = Math.max(8, Math.round(bh * 0.48));
     const xStart = Math.max(bw * 0.3, Math.min(f.w * 0.5, bw * 0.45));
     const yStart = Math.max(bh * 0.3, Math.min(f.h * 0.5, bh * 0.45));
     const xEnd = Math.max(xStart + 1, f.w - bw * 0.45);
@@ -1155,7 +1169,7 @@ export class NanoTracker {
           const lx = Math.max(0, Math.min(this.lumaW - 1, Math.floor((cx / f.w) * this.lumaW)));
           const ly = Math.max(0, Math.min(this.lumaH - 1, Math.floor((cy / f.h) * this.lumaH)));
           const diff = Math.abs(this.lumaGridCurr[ly * this.lumaW + lx] - this.lumaGridPrev[ly * this.lumaW + lx]);
-          motionBonus = Math.min(0.14, diff * 0.008);
+          motionBonus = Math.min(0.14, diff * 1.2);
         }
         const total = sim + motionBonus;
         if (total > bestScore) {
@@ -1169,24 +1183,26 @@ export class NanoTracker {
     return bestScore >= 0.42 ? { x: bestX, y: bestY, sim: bestScore } : null;
   }
 
-  /** Zero-drift inner patch lock: prevents CNN grid wobble & anchors completely still objects cleanly to 0.00px drift. */
-  private refineZeroDrift(f: TrackerFrame, cnnX: number, cnnY: number, rawShiftPx: number): [number, number] {
+  /** Zero-drift inner patch lock: holds static scenes at 0.00px & snaps moving unanchored frames cleanly. */
+  private refineZeroDrift(f: TrackerFrame, cnnX: number, cnnY: number, rawShiftPx: number, alreadyAnchored = false): [number, number] {
     if (!this.hasPatchPrev || rawShiftPx > Math.max(12, Math.min(28, Math.max(this.rawTw, this.rawTh) * 0.35))) {
       return [cnnX, cnnY];
     }
 
-    // 1. Stationary Gate: check if image pixels at prev position barely changed at all
+    // 1. Stationary Gate: hold bit-exact ONLY when luma pixels truly did not move (mad on 0..1 floats)
     const cnnDisp = Math.hypot(cnnX - this.rawPx, cnnY - this.rawPy);
-    if (cnnDisp <= 2.8) {
+    const maxStillDisp = alreadyAnchored ? 1.2 : 2.2;
+    const minStillMad = alreadyAnchored ? 0.007 : 0.010;
+    const minStillZncc = alreadyAnchored ? 0.992 : 0.988;
+    if (cnnDisp <= maxStillDisp) {
       this.samplePatch(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.patchTemp);
       const st0 = this.patchStats(this.patchPrev, this.patchTemp);
-      if (st0.mad <= 2.3 && st0.zncc >= 0.968) {
-        // Check 4 tiny cardinal ±1px shifts to be sure it didn't subtly slide 0.5-1px cleanly
+      if (st0.mad <= minStillMad && st0.zncc >= minStillZncc) {
         let better = false;
         for (const [ox, oy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
           this.samplePatch(f, this.rawPx + ox, this.rawPy + oy, this.rawTw, this.rawTh, this.patchTemp);
           const s = this.patchStats(this.patchPrev, this.patchTemp);
-          if (s.zncc > st0.zncc + 0.006) {
+          if (s.zncc > st0.zncc + 0.004) {
             better = true;
             break;
           }
@@ -1197,17 +1213,26 @@ export class NanoTracker {
       }
     }
 
-    // 2. CNN-Bounded Local 3×3 ZNCC Sub-Pixel Lock (clamped ±1.6px around CNN so zero multi-frame creep!)
+    // Frame-0 anchor already found the exact sub-pixel lock — don't fight it with patchPrev
+    if (alreadyAnchored) return [cnnX, cnnY];
+
+    // 2. CNN-Bounded Local 3×3 ZNCC Sub-Pixel Lock (prefers immutable patchAnchor when scale matches, else patchPrev)
     const bx = Math.round(cnnX);
     const by = Math.round(cnnY);
     const grid = this.refineGrid;
+    const scaleOk = Math.hypot(this.rawTw, this.rawTh) / Math.max(1, Math.hypot(this.w0, this.h0));
+    const useRef = scaleOk >= 0.85 && scaleOk <= 1.18 ? this.patchAnchor : this.patchPrev;
     let bestZ = -1;
     let bestDx = 0;
     let bestDy = 0;
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         this.samplePatch(f, bx + dx, by + dy, this.rawTw, this.rawTh, this.patchTemp);
-        const z = this.patchStats(this.patchPrev, this.patchTemp).zncc;
+        let z = this.patchStats(useRef, this.patchTemp).zncc;
+        if (useRef !== this.patchPrev && z < 0.78) {
+          const zp = this.patchStats(this.patchPrev, this.patchTemp).zncc;
+          if (zp > z) z = zp;
+        }
         grid[(dy + 1) * 3 + (dx + 1)] = z;
         if (z > bestZ) {
           bestZ = z;
@@ -1216,7 +1241,7 @@ export class NanoTracker {
         }
       }
     }
-    if (bestZ < 0.90) return [cnnX, cnnY];
+    if (bestZ < 0.88) return [cnnX, cnnY];
 
     let subX = bx + bestDx;
     let subY = by + bestDy;
@@ -1227,10 +1252,10 @@ export class NanoTracker {
       if (denY < -1e-4) subY += Math.max(-0.5, Math.min(0.5, (0.5 * (grid[1] - grid[7])) / denY));
     }
 
-    // Strictly tie sub-pixel alignment within ±1.6px of CNN center (can NEVER drift off target!)
-    const ddx = Math.max(-1.6, Math.min(1.6, subX - cnnX));
-    const ddy = Math.max(-1.6, Math.min(1.6, subY - cnnY));
-    return [cnnX + ddx * 0.72, cnnY + ddy * 0.72];
+    const lim = Math.max(1.8, Math.min(3.0, Math.max(this.rawTw, this.rawTh) * 0.2));
+    const ddx = Math.max(-lim, Math.min(lim, subX - cnnX));
+    const ddy = Math.max(-lim, Math.min(lim, subY - cnnY));
+    return [cnnX + ddx * 0.88, cnnY + ddy * 0.88];
   }
 
   /** Admit crisp diverse viewpoints into multi-view gallery with strict anti-background poisoning checks. */
@@ -1242,8 +1267,8 @@ export class NanoTracker {
 
     this.extractHist(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.histTmp);
     const histSim = bhattacharyya(this.histTmp, this.hist0);
-    // Allow gradual appearance/angle transitions only if strongly supported by neural continuity or color agreement
-    if (histSim < 0.42 && hit.score < 0.85) return;
+    // Allow gradual appearance/angle transitions only if strongly supported by slot-0 palette + neural continuity
+    if (histSim < 0.36 || (histSim < 0.44 && hit.score < 0.85)) return;
 
     const sum = this.rawTw + this.rawTh;
     const sz = Math.max(12, Math.sqrt((this.rawTw + CONTEXT * sum) * (this.rawTh + CONTEXT * sum)));
@@ -1295,12 +1320,20 @@ export class NanoTracker {
     if (areaR < 0.30 || areaR > 3.2 || aspR < 0.45 || aspR > 2.2) return false;
 
     const bestHistSim = this.histSimAt(f, hit.x, hit.y, rw, rh, viewIdx);
-    const ancSim = this.blur > 0.22
-      ? this.blurAnchorSimAt(f, hit.x, hit.y, rw, rh, this.vx || hit.x - this.lastGoodX, this.vy || hit.y - this.lastGoodY)
+    const hs0 = viewIdx === 0 ? bestHistSim : this.histSimAt(f, hit.x, hit.y, rw, rh, 0);
+    if (viewIdx > 0 && hs0 < 0.20 && this.histSimCoarseAt(f, hit.x, hit.y, rw, rh) < 0.58) return false;
+    const effBlur = Math.min(this.blur, this.blurAtPos(f, hit.x, hit.y));
+    const bdx = this.vx || hit.x - this.lastGoodX;
+    const bdy = this.vy || hit.y - this.lastGoodY;
+    const bMag = Math.hypot(bdx, bdy);
+    const maxSmear = Math.max(10, Math.max(rw, rh) * 0.85);
+    const sScale = bMag > maxSmear ? maxSmear / bMag : 1;
+    const ancSim = effBlur > 0.22
+      ? this.blurAnchorSimAt(f, hit.x, hit.y, rw, rh, bdx * sScale, bdy * sScale)
       : this.anchorSimAt(f, hit.x, hit.y, rw, rh);
     // A re-acquisition is a lock on something that was not being tracked a moment ago: it must also look like the
     // target in structure, otherwise the scenery it landed on would be adopted.
-    if (ancSim < 0.2) return false;
+    if (ancSim < (effBlur > 0.22 ? 0.26 : 0.22)) return false;
     const dist = Math.hypot(hit.x - this.lastGoodX, hit.y - this.lastGoodY);
     const localReach = Math.max(this.rawTw, this.rawTh) * 1.6;
     if (dist <= localReach && hit.score >= 0.5 + need && bestHistSim >= 0.28) {
@@ -1311,7 +1344,7 @@ export class NanoTracker {
     if (hit.score >= 0.82 + need && hit.psr >= 0.22 && bestHistSim >= 0.24) return true;
 
     // blurred target: coarse colours and directional blurred anchor still agree cleanly
-    if (this.blur > 0.22 && hit.score >= 0.56 + need && hit.psr >= 0.16 && this.histSimCoarseAt(f, hit.x, hit.y, rw, rh) >= 0.50 && ancSim >= 0.24) return true;
+    if (effBlur > 0.22 && hit.score >= 0.56 + need && hit.psr >= 0.16 && bestHistSim >= 0.18 && this.histSimCoarseAt(f, hit.x, hit.y, rw, rh) >= 0.58 && ancSim >= 0.26) return true;
 
     // 2-frame consistency gate for moderate far matches
     if (hit.score >= 0.55 + need && bestHistSim >= 0.32) {
@@ -1347,8 +1380,23 @@ export class NanoTracker {
     this.frameNo++;
     if (this.frameNo === 1 || this.frameNo % 6 === 0) this.mean(f);
     this.trackLumaSource(f);
-    this.blur = this.blurAt(f);
     this.pixels.update(f, Math.max(this.rawTw, this.rawTh));
+    let preBlur = this.blurAt(f);
+    if (this.pixels.lOk) {
+      const lx = Math.max(0, Math.min(f.w, this.rawPx + this.pixels.ldx));
+      const ly = Math.max(0, Math.min(f.h, this.rawPy + this.pixels.ldy));
+      preBlur = Math.min(preBlur, this.blurAtPos(f, lx, ly));
+      if (preBlur >= 0.28 && Math.max(this.rawTw, this.rawTh) < 28) {
+        for (const [ox, oy] of [[4, 0], [-4, 0], [0, 4], [0, -4]]) {
+          const b = this.blurAtPos(f, Math.max(0, Math.min(f.w, lx + ox)), Math.max(0, Math.min(f.h, ly + oy)));
+          if (b < preBlur) preBlur = b;
+        }
+      }
+    } else if (this.pixels.gOk) {
+      const bGlo = this.blurAtPos(f, Math.max(0, Math.min(f.w, this.rawPx + this.pixels.gdx)), Math.max(0, Math.min(f.h, this.rawPy + this.pixels.gdy)));
+      if (bGlo < preBlur) preBlur = bGlo;
+    }
+    this.blur = preBlur;
 
     const sum = this.rawTw + this.rawTh;
     const sz = Math.max(12, Math.sqrt((this.rawTw + CONTEXT * sum) * (this.rawTh + CONTEXT * sum)));
@@ -1365,17 +1413,44 @@ export class NanoTracker {
       // sensor (phase correlation on the target's own neighbourhood) measures the move directly — which arrives a
       // frame earlier than the filter on a whip pan, a hand-held jump or a motion-blurred smear.
       const kp = this.kalman.predict(size0);
+      const kalLeadX = kp.x - this.rawPx;
+      const kalLeadY = kp.y - this.rawPy;
+      const emaLeadX = this.vx + this.ax * 0.5;
+      const emaLeadY = this.vy + this.ay * 0.5;
       let leadX = this.pixels.gOk && this.pixels.shake
         ? this.pixels.gdx + this.relVx + 0.5 * this.relAx
-        : this.vx + this.ax * 0.5;
+        : !this.pixels.shake && kp.sigma < size0 * 0.75
+          ? kalLeadX * 0.5 + emaLeadX * 0.5
+          : emaLeadX;
       let leadY = this.pixels.gOk && this.pixels.shake
         ? this.pixels.gdy + this.relVy + 0.5 * this.relAy
-        : this.vy + this.ay * 0.5;
-      if (this.tune.pixelLead) {
-        // a smeared target has no stable pixels: the sensor would measure the smear, so the tracker's own
-        // history (plus global camera shake) leads instead
-        if (this.pixels.lOk && this.blur < 0.3) {
-          const disagree = Math.hypot(this.pixels.ldx - leadX, this.pixels.ldy - leadY);
+        : !this.pixels.shake && kp.sigma < size0 * 0.75
+          ? kalLeadY * 0.5 + emaLeadY * 0.5
+          : emaLeadY;
+      const ancLeadW = this.w0;
+      const ancLeadH = this.h0;
+      let pixSafe = false;
+      if (this.tune.pixelLead && this.pixels.lOk && this.blur < 0.58) {
+        const disagree = Math.hypot(this.pixels.ldx - leadX, this.pixels.ldy - leadY);
+        if (this.pixels.shake || disagree <= Math.max(3, size0 * 0.12) || !this.anchor.ready) {
+          pixSafe = true;
+        } else {
+          // On steady/panning shots, verify local phase correlation didn't lock onto panning background instead of fast target
+          const vxP = Math.max(0, Math.min(f.w, this.rawPx + leadX));
+          const vyP = Math.max(0, Math.min(f.h, this.rawPy + leadY));
+          const pxP = Math.max(0, Math.min(f.w, this.rawPx + this.pixels.ldx));
+          const pyP = Math.max(0, Math.min(f.h, this.rawPy + this.pixels.ldy));
+          const sVel = this.anchor.simRef(f, vxP, vyP, ancLeadW, ancLeadH);
+          const sPix = this.anchor.simRef(f, pxP, pyP, ancLeadW, ancLeadH);
+          if (sPix >= sVel - 0.10) {
+            pixSafe = true;
+          } else if (sVel < 0.55) {
+            const evVel = sVel + 0.55 * this.anchor.simColor(f, vxP, vyP, ancLeadW, ancLeadH);
+            const evPix = sPix + 0.55 * this.anchor.simColor(f, pxP, pyP, ancLeadW, ancLeadH);
+            if (evPix >= evVel - 0.12) pixSafe = true;
+          }
+        }
+        if (pixSafe) {
           if (disagree > Math.max(3, size0 * 0.12)) {
             leadX = this.pixels.ldx;
             leadY = this.pixels.ldy;
@@ -1390,8 +1465,20 @@ export class NanoTracker {
       const dynWin = predDisp > size0 * 0.2 ? 0.08 : 0.16;
 
       // How far the 255 window can still see the target — and whether this frame is too uncertain for it.
+      // When pixel-motion sensor OR anchor appearance check confirms (predX, predY) is already on target, avoid 383 overhead.
       const reach = Math.max(4, (sx - size0) * 0.5);
-      const tooUncertain = this.tune.preEscalate && (speed > reach * 0.85 || predDisp > reach * 0.85 || kp.sigma > reach * 0.9);
+      const sharpLead = pixSafe;
+      const effSigma = sharpLead ? kp.sigma * 0.58 : kp.sigma;
+      const effDisp = sharpLead ? Math.hypot(leadX - this.pixels.ldx, leadY - this.pixels.ldy) : predDisp;
+      const predRefMin = this.pixels.shake ? 0.52 + 0.20 * this.anchor.ambiguity : 0.42;
+      const predAnchored =
+        this.anchor.ready &&
+        this.blur < 0.30 &&
+        predDisp > reach * 0.85 &&
+        (this.anchor.simRef(f, predX, predY, ancLeadW, ancLeadH) >= predRefMin ||
+          (!this.pixels.shake && this.anchor.simColor(f, predX, predY, ancLeadW, ancLeadH) >= 0.82));
+      const tooUncertain =
+        this.tune.preEscalate && !predAnchored && (speed > reach * 1.25 || effDisp > reach * 0.95 || effSigma > reach * 1.15);
 
       let plausible1 = false;
       let didDyn383 = false;
@@ -1410,8 +1497,10 @@ export class NanoTracker {
       }
 
       if (!plausible1) {
-        const xf = await this.embed(this.crop(f, predX, predY, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
-        const res1 = await this.evalViewsOnFeature(xf, predX, predY, scaleZ, dynWin, true);
+        const fbX = didDyn383 ? this.rawPx : predX;
+        const fbY = didDyn383 ? this.rawPy : predY;
+        const xf = await this.embed(this.crop(f, fbX, fbY, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
+        const res1 = await this.evalViewsOnFeature(xf, fbX, fbY, scaleZ, didDyn383 ? 0.0 : dynWin, true);
         r = res1.hit;
         matchedView = res1.viewIdx;
         plausible1 = this.isPlausibleLock(f, r, matchedView);
@@ -1425,36 +1514,44 @@ export class NanoTracker {
           const searchCy = Math.max(0, Math.min(f.h, this.rawPy + (this.pixels.gOk && this.pixels.shake ? leadY : this.vy * lead)));
           const resDyn = await this.evaluateDynamicGrid(f, searchCx, searchCy, sz, scaleZ, leadX, leadY);
           if (this.isPlausibleLock(f, resDyn.hit, resDyn.viewIdx)) {
-            const h1 = this.histSimAt(f, r.x, r.y, r.w, r.h, matchedView);
+            const h1 = plausible1 ? this.histSimAt(f, r.x, r.y, r.w, r.h, matchedView) : 0;
             const q1 = plausible1 ? r.score * (0.62 + 0.38 * h1) : -1;
             if (resDyn.quality > q1) {
               r = resDyn.hit;
               matchedView = resDyn.viewIdx;
+              plausible1 = true;
             }
           }
         }
       }
 
       // If still implausible or missed due to >1.5x crop whip jump, also probe global appearance proposal on SAME frame!
-      if (r && !this.isPlausibleLock(f, r, matchedView)) {
+      if (r && !plausible1) {
         const prop = this.findGlobalAppearanceProposal(f);
         if (prop) {
           const xfProp = await this.embed(this.crop(f, prop.x, prop.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
           const resProp = await this.evalViewsOnFeature(xfProp, prop.x, prop.y, scaleZ, 0.0, true);
+          const hProp = this.histSimAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h, resProp.viewIdx);
+          const cProp = this.histSimCoarseAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h);
+          const maxSm = Math.max(10, Math.max(resProp.hit.w, resProp.hit.h) * 0.85);
+          const vMag = Math.hypot(this.vx, this.vy);
+          const vs = vMag > maxSm ? maxSm / vMag : 1;
           if (
             this.isPlausibleLock(f, resProp.hit, resProp.viewIdx) &&
             resProp.hit.score >= 0.56 &&
             resProp.hit.psr >= 0.12 &&
-            this.blurAnchorSimAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h, resProp.hit.x - this.rawPx, resProp.hit.y - this.rawPy) >= 0.25
+            (hProp >= 0.40 || cProp >= 0.65) &&
+            this.blurAnchorSimAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h, this.vx * vs, this.vy * vs) >= 0.28
           ) {
             r = resProp.hit;
             matchedView = resProp.viewIdx;
+            plausible1 = true;
           }
         }
       }
 
       // Final plausibility check before accepting normal track
-      if (!r || !this.isPlausibleLock(f, r, matchedView)) {
+      if (!r || !plausible1) {
         if (this.lastRelock && this.frameNo - this.lastRelock.frame <= 10) {
           // A lock that is lost again within a few frames is the same mistake repeating: remember the spot.
           this.relockFails = Math.min(6, this.relockFails + 1);
@@ -1464,6 +1561,8 @@ export class NanoTracker {
         this.searching = 1;
         this.lastGoodX = this.rawPx;
         this.lastGoodY = this.rawPy;
+        this.lostVx = this.vx;
+        this.lostVy = this.vy;
         this.vx *= 0.4;
         this.vy *= 0.4;
         this.relVx *= 0.5;
@@ -1487,7 +1586,7 @@ export class NanoTracker {
         }
       }
 
-      // 1) Local wide dynamic check around lastGood OR systematic full-frame dynamic tile sweep
+      // 1) Local wide dynamic check around lastGood / predicted trajectory OR systematic full-frame dynamic tile sweep
       if (!r) {
         const tileSpan = sz * (DYN_383 / EXEMPLAR) * 0.72;
         const cols = Math.max(1, Math.ceil(f.w / Math.max(40, tileSpan)));
@@ -1500,7 +1599,11 @@ export class NanoTracker {
         let scanX = this.lastGoodX + gmx;
         let scanY = this.lastGoodY + gmy;
         const checkLastGood = this.searching % 3 === 1;
-        if (!checkLastGood) {
+        const checkPredVel = !checkLastGood && this.searching <= 5 && this.searching % 3 === 2 && Math.hypot(this.lostVx, this.lostVy) > 2;
+        if (checkPredVel) {
+          scanX = Math.max(0, Math.min(f.w, this.lastGoodX + this.lostVx * this.searching + gmx));
+          scanY = Math.max(0, Math.min(f.h, this.lastGoodY + this.lostVy * this.searching + gmy));
+        } else if (!checkLastGood) {
           const tIdx = this.tileCursor % totalTiles;
           this.tileCursor++;
           const tr = Math.floor(tIdx / cols);
@@ -1515,7 +1618,7 @@ export class NanoTracker {
           matchedView = resScan.viewIdx;
         } else {
           // 2) Full-frame appearance proposal (global color+luma+motion match across entire frame!)
-          const prop = this.searching % 2 === 0 ? this.findGlobalAppearanceProposal(f) : null;
+          const prop = (this.searching <= 4 || this.searching % 2 === 0) ? this.findGlobalAppearanceProposal(f) : null;
           if (prop && Math.hypot(prop.x - scanX, prop.y - scanY) > sx * 0.25) {
             const xfProp = await this.embed(this.crop(f, prop.x, prop.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
             const resProp = await this.evalViewsOnFeature(xfProp, prop.x, prop.y, scaleZ, 0.0, true);
@@ -1557,33 +1660,50 @@ export class NanoTracker {
 
     const cnnX = Math.max(0, Math.min(f.w, r.x - this.biasX * biasAtten));
     const cnnY = Math.max(0, Math.min(f.h, r.y - this.biasY * biasAtten));
+    // Re-evaluate blur at the actual located position so off-center tiny/fast targets don't falsely disable the anchor
+    this.blur = this.blurAtPos(f, cnnX, cnnY);
 
-    // ── anchor: re-register the exact selection and pull the box back onto it ──
-    // The network answers "something that looks like this"; the anchor answers "the very pixels that were
-    // selected". A bounded correction keeps the tracker on the spot it was placed on even when the area is tiny
-    // or its neighbours look alike, and the round-trip check makes sure the correction is a real move.
+    // ── anchor: re-register the exact selection EVERY crisp frame so even/odd jitter is impossible ──
     let regX = cnnX;
     let regY = cnnY;
     const sizeA = Math.max(this.rawTw, this.rawTh);
     let anchored = false;
-    const anchorEvery = sizeA < 40 || this.anchor.ambiguity > 0.3 ? 1 : 2;
-    // The anchor is only allowed to speak on a crisp frame, on a confident lock, and never in the first frames
-    // after a re-acquisition (the reference still describes where the target was before it was lost).
-    const anchorOk = this.tune.anchor && this.anchor.ready && !wasSearching && this.blur < 0.25 && r.score >= 0.55 && this.frameNo > 2 && this.frameNo - this.lastRelockFrame > 3;
-    if (anchorOk && this.frameNo % anchorEvery === 0) {
-      const radius = Math.max(2, Math.min(8, sizeA * 0.28));
-      const useRecent = this.anchorMiss > 12;
-      const hit = this.anchor.locate(f, cnnX, cnnY, this.rawTw, this.rawTh, radius, useRecent);
-      if (hit && hit.zncc >= (useRecent ? 0.85 : 0.78) && hit.margin >= 0.1) {
-        const budget = Math.max(1, Math.min(3, sizeA * 0.2)) * (1 - 0.35 * this.anchor.ambiguity);
-        const ax = cnnX + Math.max(-budget, Math.min(budget, hit.dx)) * 0.7;
-        const ay = cnnY + Math.max(-budget, Math.min(budget, hit.dy)) * 0.7;
+    let anchoredFromRef = false;
+    const scaleDelta = Math.abs(this.tw / Math.max(1, this.w0) - 1) + Math.abs(this.th / Math.max(1, this.h0) - 1);
+    const ancW = !this.followSize || scaleDelta < 0.14 ? this.w0 : this.tw;
+    const ancH = !this.followSize || scaleDelta < 0.14 ? this.h0 : this.th;
+    const anchorOk = this.tune.anchor && this.anchor.ready && !wasSearching && this.blur < 0.28 && r.score >= 0.50 && this.frameNo >= 1 && this.frameNo - this.lastRelockFrame >= 1;
+    if (anchorOk) {
+      const radius = Math.max(6.5, Math.min(20, sizeA * 0.72));
+      let useRecent = this.anchorMiss >= 2;
+      let hit = this.anchor.locate(f, cnnX, cnnY, ancW, ancH, radius, false);
+      const isolatedMargin = this.anchor.ambiguity > 0.35 ? 0.24 : 0.16;
+      const refGood = !!hit && ((hit.zncc >= 0.68 && hit.margin >= (hit.zncc >= 0.78 ? 0.032 : 0.065)) || (hit.zncc >= 0.52 && hit.margin >= isolatedMargin));
+      if (refGood) {
+        useRecent = false;
+      } else if (useRecent) {
+        const hitRec = this.anchor.locate(f, cnnX, cnnY, ancW, ancH, radius, true);
+        if (hitRec && hitRec.zncc >= 0.84 && hitRec.margin >= (hitRec.zncc >= 0.90 ? 0.045 : 0.075)) {
+          hit = hitRec;
+        } else {
+          hit = null;
+        }
+      } else {
+        hit = null;
+      }
+      if (hit) {
+        const budget = Math.max(7.5, Math.min(18.0, sizeA * 0.72)) * (1 - 0.22 * this.anchor.ambiguity);
+        const pull = useRecent ? 0.80 : 0.97;
+        const ax = cnnX + Math.max(-budget, Math.min(budget, hit.dx)) * pull;
+        const ay = cnnY + Math.max(-budget, Math.min(budget, hit.dy)) * pull;
         const move = Math.hypot(ax - this.rawPx, ay - this.rawPy);
-        const rt = move > 0.75 && move < radius + 8 ? this.anchor.roundTrip(f, this.rawPx, this.rawPy, ax, ay, this.rawTw, this.rawTh, Math.ceil(move) + 2) : 0;
-        if (rt <= Math.max(1.2, sizeA * 0.06)) {
+        const needRt = (move > 2.8 && move < radius + 8) || (move > 0.9 && (hit.margin < 0.11 || this.anchor.ambiguity > 0.35));
+        const rt = needRt ? this.anchor.roundTrip(f, this.rawPx, this.rawPy, ax, ay, ancW, ancH, Math.ceil(move) + 2) : 0;
+        if (rt <= Math.max(1.45, sizeA * 0.075)) {
           regX = ax;
           regY = ay;
           anchored = true;
+          anchoredFromRef = !useRecent && hit.zncc >= 0.70;
           this.anchorMiss = 0;
         } else {
           this.anchorMiss++;
@@ -1594,18 +1714,18 @@ export class NanoTracker {
     }
 
     const stepDist = Math.hypot(regX - this.rawPx, regY - this.rawPy);
-    // Under motion blur the pixel-level lock is meaningless (the patch has no stable detail), so the network's
-    // own estimate is used and the search window keeps leading with the measured velocity.
     const [nx, ny] = !wasSearching && r.score >= 0.34 && this.blur < 0.45
-      ? this.refineZeroDrift(f, regX, regY, stepDist)
+      ? this.refineZeroDrift(f, regX, regY, stepDist, anchored)
       : [regX, regY];
 
-    // Update bounding box size cleanly ONLY on solid semantic matches (prevents partial-occlusion box collapse)
+    // Update bounding box size cleanly ONLY on solid semantic matches (prevents tiny-target / partial-occlusion collapse)
     let nw = this.rawTw;
     let nh = this.rawTh;
     if (r.score >= 0.48 || wasSearching) {
-      nw = Math.max(6, Math.min(f.w, Math.max(this.w0 * 0.22, Math.min(this.w0 * 5.0, r.w))));
-      nh = Math.max(6, Math.min(f.h, Math.max(this.h0 * 0.22, Math.min(this.h0 * 5.0, r.h))));
+      const minScaleW = this.w0 < 28 && r.score < 0.85 ? 0.65 : 0.22;
+      const minScaleH = this.h0 < 28 && r.score < 0.85 ? 0.65 : 0.22;
+      nw = Math.max(6, Math.min(f.w, Math.max(this.w0 * minScaleW, Math.min(this.w0 * 5.0, r.w))));
+      nh = Math.max(6, Math.min(f.h, Math.max(this.h0 * minScaleH, Math.min(this.h0 * 5.0, r.h))));
     }
 
     if (!wasSearching) {
@@ -1617,7 +1737,6 @@ export class NanoTracker {
         this.vx = 0;
         this.vy = 0;
       } else {
-        // Adaptive velocity filter: snappy on abrupt motion changes, damped on steady motion
         const jump = Math.hypot(dx - this.vx, dy - this.vy);
         const alpha = jump > Math.max(this.rawTw, this.rawTh) * 0.25 ? 0.72 : 0.55;
         this.vx = this.vx * (1 - alpha) + dx * alpha;
@@ -1654,6 +1773,8 @@ export class NanoTracker {
       this.fh.reset(nh);
     }
 
+    const abruptMove = !wasSearching && (this.pixels.shake || anchored) && Math.hypot(nx - (this.px + this.vx), ny - (this.py + this.vy)) > Math.max(4.5, sizeA * 0.22);
+
     this.rawPx = nx;
     this.rawPy = ny;
     this.rawTw = nw;
@@ -1661,15 +1782,39 @@ export class NanoTracker {
     this.lastGoodX = nx;
     this.lastGoodY = ny;
 
-    // Micro-deadzone before OneEuro so held stationary coordinates stay bit-exact
-    if (!wasSearching && Math.hypot(nx - this.px, ny - this.py) < 0.14 && Math.hypot(this.vx, this.vy) < 0.2) {
+    const filterSize = () => {
+      if (wasSearching) return;
+      if (anchored && Math.abs(nw - this.tw) < this.w0 * 0.025 && Math.abs(nh - this.th) < this.h0 * 0.025) return;
       this.tw = this.fw.filter(nw);
       this.th = this.fh.filter(nh);
+    };
+
+    if (anchored) {
+      this.fx.setParams(2.8, 0.72);
+      this.fy.setParams(2.8, 0.72);
     } else {
-      this.px = wasSearching ? nx : this.fx.filter(nx);
-      this.py = wasSearching ? ny : this.fy.filter(ny);
-      this.tw = wasSearching ? nw : this.fw.filter(nw);
-      this.th = wasSearching ? nh : this.fh.filter(nh);
+      this.fx.setParams(1.4, 0.28);
+      this.fy.setParams(1.4, 0.28);
+    }
+
+    // Micro-deadzone before OneEuro so stationary scenes stay bit-exact; snap on true shake reversals so overlays never lag
+    if (abruptMove) {
+      this.fx.reset(nx);
+      this.fy.reset(ny);
+      this.px = nx;
+      this.py = ny;
+      filterSize();
+    } else if (!wasSearching && Math.hypot(nx - this.px, ny - this.py) < 0.16 && Math.hypot(this.vx, this.vy) < 0.28) {
+      filterSize();
+    } else {
+      const useVelFF = !wasSearching && !this.pixels.shake && (anchored || r.score >= 0.72) && Math.hypot(this.vx, this.vy) >= 0.45;
+      const ffVx = useVelFF ? this.vx + this.ax * 0.5 : 0;
+      const ffVy = useVelFF ? this.vy + this.ay * 0.5 : 0;
+      this.px = wasSearching ? nx : this.fx.filter(nx, 30, ffVx);
+      this.py = wasSearching ? ny : this.fy.filter(ny, 30, ffVy);
+      this.tw = wasSearching ? nw : this.tw;
+      this.th = wasSearching ? nh : this.th;
+      filterSize();
     }
 
     this.samplePatch(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.patchPrev);
@@ -1678,14 +1823,21 @@ export class NanoTracker {
     // fold the measured centre into the motion filter, and point the pixel sensor at the new place
     if (wasSearching) this.kalman.reset(nx, ny);
     else this.kalman.update(nx, ny, Math.min(1, r.score), sizeA);
-    this.pixels.setLocal(this.rawPx, this.rawPy, this.rawTw, this.rawTh, Math.hypot(this.vx, this.vy) + Math.hypot(this.pixels.ldx, this.pixels.ldy));
+    this.pixels.setLocal(this.rawPx, this.rawPy, this.rawTw, this.rawTh, Math.max(Math.hypot(this.vx, this.vy), stepDist));
     this.anchor.keepPrev(f);
-    // the slowly-updated anchor template only ever learns from a crisp, confident, anchored frame
-    if (anchored && !wasSearching && this.blur < 0.3 && r.score >= 0.7 && this.frameNo % 3 === 0) {
-      this.anchor.commit(f, nx, ny, this.rawTw, this.rawTh, 0.12);
+    // the slowly-updated anchor template learns only from crisp, frame-0-verified locks so it never ratchets off-target
+    if (anchoredFromRef && !wasSearching && this.blur < 0.25 && r.score >= 0.72 && (this.frameNo === 1 || this.frameNo % 4 === 0)) {
+      this.anchor.commit(f, nx, ny, ancW, ancH, this.frameNo === 1 ? 0.15 : 0.08);
     }
 
-    if (!wasSearching && this.frameNo % 4 === 0 && this.blur < 0.35) {
+    // Only invoke extra ONNX exemplar embedding when viewpoint/appearance genuinely shifted & target is solidly locked
+    if (
+      !wasSearching &&
+      this.blur < 0.30 &&
+      this.frameNo % 24 === 0 &&
+      (anchored || r.psr >= 0.24) &&
+      (r.score < 0.74 || Math.abs(r.w / Math.max(1, r.h) - this.w0 / Math.max(1, this.h0)) > 0.22)
+    ) {
       await this.maybeAddGalleryView(f, r);
     }
 

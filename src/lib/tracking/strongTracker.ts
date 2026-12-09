@@ -437,7 +437,7 @@ export class StrongEdgeTracker {
         const oy = quadCy(o.quad);
         const oSize = quadSize(o.quad);
         const d = Math.hypot(ox - ex, oy - ey);
-        const disagreeThr = Math.max(3.5, Math.max(esz, oSize) * 0.11);
+        const disagreeThr = Math.max(3.8, Math.max(esz, oSize) * 0.14);
 
         if (d > disagreeThr) {
           // Arbitrate edge vs object tracker using appearance + directional blur-aware structure agreement
@@ -451,8 +451,8 @@ export class StrongEdgeTracker {
 
           this.disagree++;
           if (
-            (o.conf >= 0.56 && (nanoTrust >= edgeTrust - 0.04 || edgeNcc < 0.48 || appEdge < 0.36 || this.disagree >= 2)) ||
-            (e.conf < 0.62 && o.conf >= 0.50)
+            (o.conf >= 0.56 && (nanoTrust >= edgeTrust || e.conf < 0.58 || edgeNcc < 0.45 || this.disagree >= 2)) ||
+            (e.conf < 0.55 && o.conf >= 0.50)
           ) {
             out = this.adoptNanoQuad(f, o.quad, Math.max(o.conf, nanoTrust));
             if (this.nano && this.nano.currentBlur >= 0.28) this.edgePending = true;

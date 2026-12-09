@@ -84,8 +84,8 @@ class Axis {
     // a surprise means the model was too stiff for what the target just did: open the process noise up, then let
     // it relax back so the filter does not stay twitchy
     const nis = (y * y) / s;
-    if (nis > 6) this.boost = Math.min(40, this.boost * (1 + Math.min(3, (nis - 6) * 0.25)));
-    else this.boost = Math.max(1, this.boost * 0.86);
+    if (nis > 6) this.boost = Math.min(12, this.boost * (1 + Math.min(2.2, (nis - 6) * 0.2)));
+    else this.boost = Math.max(1, this.boost * 0.65);
     return y;
   }
 

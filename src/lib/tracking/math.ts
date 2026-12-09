@@ -845,6 +845,11 @@ export class OneEuro {
     this.dCut = dCut;
   }
 
+  setParams(minCut: number, beta: number) {
+    this.minCut = minCut;
+    this.beta = beta;
+  }
+
   reset(v?: number) {
     if (v === undefined) {
       this.init = false;
@@ -856,7 +861,7 @@ export class OneEuro {
     }
   }
 
-  filter(v: number, rate = 30): number {
+  filter(v: number, rate = 30, vel = 0): number {
     if (!this.init) {
       this.x = v;
       this.dx = 0;
@@ -873,7 +878,9 @@ export class OneEuro {
     this.dx = ad * rawDx + (1 - ad) * this.dx;
     const cut = this.minCut + this.beta * Math.abs(this.dx);
     const a = alpha(cut);
-    this.x = a * v + (1 - a) * this.x;
+    const pred = this.x + vel;
+    const base = vel > 0 ? (v > this.x ? Math.min(v, pred) : this.x) : vel < 0 ? (v < this.x ? Math.max(v, pred) : this.x) : this.x;
+    this.x = a * v + (1 - a) * base;
     return this.x;
   }
 }
