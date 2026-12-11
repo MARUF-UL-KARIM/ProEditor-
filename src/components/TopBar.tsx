@@ -192,9 +192,11 @@ export function TopBar({ compact }: { compact: boolean }) {
                   <HardDriveDownload size={14} className="text-muted" /> Install as app
                 </button>
               )}
-              <button type="button" className={item} onClick={() => void makeOffline()}>
-                <CloudOff size={14} className="text-muted" /> Make available offline
-              </button>
+              {!(typeof window !== 'undefined' && (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()) && (
+                <button type="button" className={item} onClick={() => void makeOffline()}>
+                  <CloudOff size={14} className="text-muted" /> Make available offline
+                </button>
+              )}
               <button type="button" className={item} onClick={() => setModal('about')}>
                 <ShieldCheck size={14} className="text-muted" /> Privacy & how it works
               </button>

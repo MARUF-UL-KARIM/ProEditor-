@@ -32,8 +32,9 @@ import { cx } from './components/ui';
 import { installApi } from './lib/api';
 import { engine } from './lib/engine';
 import { importFiles } from './lib/media';
-import { initPersistence } from './lib/persist';
+import { flushPersistence, initPersistence } from './lib/persist';
 import { getState, projectDuration, useStore } from './lib/store';
+import { trackState } from './lib/tracking/state';
 import type { Clip, PanelId } from './types';
 
 type PillarId = 'media' | 'beats' | 'text' | 'looks' | 'effects' | 'tracking';
@@ -186,7 +187,7 @@ function PanelBody({
     case 'looks':
       return <LooksPanel />;
     case 'script':
-      return <ScriptPanel onClose={() => onOpenPanel('media')} />;
+      return <ScriptPanel onClose={onDone ?? (() => onOpenPanel('media'))} />;
     case 'tracking':
       return <TrackingPanel />;
     case 'inspector':
@@ -234,6 +235,13 @@ export default function App() {
   const selectedClip = useStore((s) => (s.selection.length === 1 ? s.project.clips.find((c) => c.id === s.selection[0]) : undefined));
   const hasSelection = selection.length > 0;
   const [sheet, setSheet] = useState<PanelId>(null);
+
+  useEffect(() => {
+    if (!compact) return;
+    return useStore.subscribe((s, prev) => {
+      if (s.panelTick !== prev.panelTick) setSheet(s.panel);
+    });
+  }, [compact]);
   const [inspectorTab, setInspectorTab] = useState('main');
   const [dragging, setDragging] = useState(false);
   const [tlH, setTlH] = useState(() => Math.round(Math.min(360, Math.max(240, window.innerHeight * 0.36))));
@@ -293,13 +301,128 @@ export default function App() {
     if (added.length && !empty) getState().toast(`Imported ${added.length} file${added.length > 1 ? 's' : ''} — tap one in Media or Overlay to add it`, 'ok');
   }, []);
 
+  const [updateReady, setUpdateReady] = useState(false);
+
+  const reloadToLatest = useCallback(async () => {
+    setUpdateReady(false);
+    await flushPersistence();
+    if ('serviceWorker' in navigator) {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration();
+        reg?.waiting?.postMessage({ type: 'SKIP_WAITING' });
+      } catch {
+        /* ignore */
+      }
+    }
+    location.reload();
+  }, []);
+
   useEffect(() => {
     installApi();
     void initPersistence();
     const cap = (window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
-    if ('serviceWorker' in navigator && import.meta.env.PROD && !cap?.isNativePlatform?.()) {
-      navigator.serviceWorker.register('/sw.js').catch(() => undefined);
-    }
+    if (!('serviceWorker' in navigator) || !import.meta.env.PROD || cap?.isNativePlatform?.()) return;
+
+    let controlled = !!navigator.serviceWorker.controller;
+    let regRef: ServiceWorkerRegistration | null = null;
+    let disposed = false;
+    let reloadTimer: number | null = null;
+    let lastVersionCheck = 0;
+
+    const tryAutoReload = async (reason: 'update' | 'isolate') => {
+      if (disposed) return;
+      const st = getState();
+      const trackingBusy = trackState().phase !== 'idle';
+      if (st.past.length > 0 || st.future.length > 0 || st.jobs.length > 0 || trackingBusy) {
+        if (reason === 'update') setUpdateReady(true);
+        return;
+      }
+      try {
+        const prev = Number(sessionStorage.getItem('offcut_sw_reloaded') || '0');
+        if (Date.now() - prev < 15_000) return;
+        sessionStorage.setItem('offcut_sw_reloaded', String(Date.now()));
+      } catch {
+        /* ignore sessionStorage errors */
+      }
+      await flushPersistence();
+      if (!disposed) location.reload();
+    };
+
+    const onControllerChange = () => {
+      const wasControlled = controlled;
+      controlled = true;
+      if (!wasControlled) {
+        // Activate COOP/COEP isolation on the first top-level load so multi-threaded WASM works immediately.
+        if (window.self === window.top && !self.crossOriginIsolated) {
+          void tryAutoReload('isolate');
+        }
+        return;
+      }
+      void tryAutoReload('update');
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+
+    const checkForBuildMismatch = async () => {
+      const now = Date.now();
+      if (now - lastVersionCheck < 8_000) return;
+      lastVersionCheck = now;
+      try {
+        void regRef?.update().catch(() => undefined);
+        if (regRef?.waiting && navigator.serviceWorker.controller) {
+          regRef.waiting.postMessage({ type: 'SKIP_WAITING' });
+        }
+        const res = await fetch('/precache.json', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = (await res.json()) as { buildId?: string };
+        const liveId = typeof data?.buildId === 'string' ? data.buildId : '';
+        if (liveId && typeof __OFFCUT_BUILD__ === 'string' && __OFFCUT_BUILD__ !== 'dev' && liveId !== __OFFCUT_BUILD__) {
+          await regRef?.update().catch(() => undefined);
+          if (regRef?.waiting) {
+            regRef.waiting.postMessage({ type: 'SKIP_WAITING' });
+          } else if (reloadTimer === null) {
+            reloadTimer = window.setTimeout(() => {
+              reloadTimer = null;
+              void tryAutoReload('update');
+            }, 2200);
+          }
+        }
+      } catch {
+        /* offline or transient error */
+      }
+    };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void checkForBuildMismatch();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    navigator.serviceWorker
+      .register('/sw.js', { updateViaCache: 'none' })
+      .then((reg) => {
+        regRef = reg;
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        }
+        reg.addEventListener('updatefound', () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              worker.postMessage({ type: 'SKIP_WAITING' });
+            }
+          });
+        });
+        return reg.update();
+      })
+      .then(() => checkForBuildMismatch())
+      .catch(() => undefined);
+
+    return () => {
+      disposed = true;
+      if (reloadTimer !== null) clearTimeout(reloadTimer);
+      navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
 
   useEffect(() => {
@@ -584,6 +707,18 @@ export default function App() {
         </div>
       )}
       {exportOpen && <ExportDialog />}
+      {updateReady && (
+        <div className="fixed bottom-16 right-3 z-[85] flex items-center gap-2.5 rounded-xl border border-accent/50 bg-raised px-3 py-2 text-[12px] text-fg shadow-2xl">
+          <span>A newer version of Offcut is ready</span>
+          <button
+            type="button"
+            onClick={() => void reloadToLatest()}
+            className="rounded-md bg-accent px-2.5 py-1 text-[11.5px] font-medium text-accent-ink hover:opacity-90"
+          >
+            Reload
+          </button>
+        </div>
+      )}
       <Toasts />
       {!loaded && <div className="fixed inset-0 z-[100] bg-ink" />}
     </div>

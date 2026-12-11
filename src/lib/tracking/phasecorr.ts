@@ -205,8 +205,10 @@ export class PhaseWindow {
       const pr = this.pr;
       const pi = this.pi;
       for (let i = 0; i < len; i++) {
-        // F_curr · conj(F_prev), whitened
+        // Save current frame's forward spectrum while correlating against previous frame's conjugate
         const crv = cr[i], civ = ci[i], prv = pr[i], piv = pi[i];
+        pr[i] = crv;
+        pi[i] = civ;
         const xr = crv * prv + civ * piv;
         const xi = civ * prv - crv * piv;
         const m = Math.sqrt(xr * xr + xi * xi) + 1e-6;
@@ -267,11 +269,12 @@ export class PhaseWindow {
       if (sy > n / 2) sy -= n;
       if (sy < -n / 2) sy += n;
       out = { dx: sx * this.scaleX, dy: sy * this.scaleY, peak: bestV, psr, ok: bestV >= 0.05 && psr >= 6 };
+    } else {
+      this.pr.set(cr);
+      this.pi.set(ci);
+      this.has = true;
     }
 
-    this.pr.set(cr);
-    this.pi.set(ci);
-    this.has = true;
     return out;
   }
 }
@@ -374,6 +377,88 @@ export function sampleRect(rgba: Uint8ClampedArray | Uint8Array, fw: number, fh:
   }
 }
 
+/** Grayscale fast-path equivalent of `sampleRect` reading 0..255 luma directly into 0..1 float output. */
+export function sampleRectGray(gray: Float32Array, fw: number, fh: number, cx: number, cy: number, hx: number, hy: number, n: number, out: Float32Array): void {
+  const sx = (2 * hx) / n;
+  const sy = (2 * hy) / n;
+  const x0 = cx - hx;
+  const y0 = cy - hy;
+  const tapsX = sx >= 6.0 ? 4 : sx >= 3.0 ? 3 : sx >= 1.7 ? 2 : 1;
+  const tapsY = sy >= 6.0 ? 4 : sy >= 3.0 ? 3 : sy >= 1.7 ? 2 : 1;
+  const maxX = fw - 1;
+  const maxY = fh - 1;
+  const inv = 0.00390625 / (tapsX * tapsY);
+
+  const needX = n * tapsX;
+  const needY = n * tapsY;
+  if (srXOff.length < needX) srXOff = new Int32Array(needX);
+  if (srYRow.length < needY) srYRow = new Int32Array(needY);
+
+  for (let i = 0; i < n; i++) {
+    const baseX = x0 + (i + 0.5) * sx;
+    const dst = i * tapsX;
+    for (let tx = 0; tx < tapsX; tx++) {
+      let px = Math.round(baseX + ((tx + 0.5) / tapsX - 0.5) * sx);
+      if (px < 0) px = 0;
+      else if (px > maxX) px = maxX;
+      srXOff[dst + tx] = px;
+    }
+  }
+  for (let j = 0; j < n; j++) {
+    const baseY = y0 + (j + 0.5) * sy;
+    const dst = j * tapsY;
+    for (let ty = 0; ty < tapsY; ty++) {
+      let py = Math.round(baseY + ((ty + 0.5) / tapsY - 0.5) * sy);
+      if (py < 0) py = 0;
+      else if (py > maxY) py = maxY;
+      srYRow[dst + ty] = py * fw;
+    }
+  }
+
+  if (tapsX === 1 && tapsY === 1) {
+    for (let j = 0; j < n; j++) {
+      const dst = j * n;
+      const row = srYRow[j];
+      for (let i = 0; i < n; i++) {
+        out[dst + i] = gray[row + srXOff[i]] * inv;
+      }
+    }
+    return;
+  }
+
+  if (tapsX === 2 && tapsY === 2) {
+    for (let j = 0; j < n; j++) {
+      const dst = j * n;
+      const yBase = j << 1;
+      const r0 = srYRow[yBase];
+      const r1 = srYRow[yBase + 1];
+      for (let i = 0; i < n; i++) {
+        const xBase = i << 1;
+        const x0o = srXOff[xBase];
+        const x1o = srXOff[xBase + 1];
+        out[dst + i] = (gray[r0 + x0o] + gray[r0 + x1o] + gray[r1 + x0o] + gray[r1 + x1o]) * inv;
+      }
+    }
+    return;
+  }
+
+  for (let j = 0; j < n; j++) {
+    const dst = j * n;
+    const yBase = j * tapsY;
+    for (let i = 0; i < n; i++) {
+      const xBase = i * tapsX;
+      let acc = 0;
+      for (let ty = 0; ty < tapsY; ty++) {
+        const row = srYRow[yBase + ty];
+        for (let tx = 0; tx < tapsX; tx++) {
+          acc += gray[row + srXOff[xBase + tx]];
+        }
+      }
+      out[dst + i] = acc * inv;
+    }
+  }
+}
+
 const GLOBAL_N = 64;
 const LOCAL_N = 32;
 
@@ -411,6 +496,7 @@ export class PixelMotion {
   private globalPending = false;
   private primed = false;
   private prevRgba: Uint8ClampedArray | null = null;
+  private prevGray: Float32Array | null = null;
   private prevW = 0;
   private prevH = 0;
   private recentPeak = 0;
@@ -437,6 +523,7 @@ export class PixelMotion {
     this.pending = false;
     this.globalPending = false;
     this.prevRgba = null;
+    this.prevGray = null;
     this.recentPeak = 0;
     this.gdx = this.gdy = this.ldx = this.ldy = 0;
     this.gOk = this.lOk = false;
@@ -465,7 +552,9 @@ export class PixelMotion {
     this.hasPrevLbuf = false;
     this.globalSpecStale = false;
     this.localSpecStale = false;
-    this.prevRgba = f.rgba;
+    const hasGray = f.gray.length >= f.w * f.h;
+    this.prevGray = hasGray ? f.gray : null;
+    this.prevRgba = !hasGray ? f.rgba : null;
     this.prevW = f.w;
     this.prevH = f.h;
     this.gdx = gdx;
@@ -498,8 +587,9 @@ export class PixelMotion {
 
   /** Measure the motion between the previous frame and this one. */
   update(f: TrackerFrame, targetSize: number): void {
+    const hasGray = f.gray.length >= f.w * f.h;
     const rgba = f.rgba;
-    if (!rgba) {
+    if (!hasGray && !rgba) {
       this.gOk = this.lOk = false;
       return;
     }
@@ -507,7 +597,11 @@ export class PixelMotion {
     this.global.scaleX = f.w / GLOBAL_N;
     this.global.scaleY = f.h / GLOBAL_N;
     if (this.globalPending) {
-      if (this.prevRgba && this.prevW === f.w && this.prevH === f.h) {
+      if (this.prevGray && this.prevW === f.w && this.prevH === f.h) {
+        sampleRectGray(this.prevGray, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.prevGbuf);
+        this.hasPrevGbuf = true;
+        this.globalSpecStale = true;
+      } else if (this.prevRgba && this.prevW === f.w && this.prevH === f.h) {
         sampleRect(this.prevRgba, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.prevGbuf);
         this.hasPrevGbuf = true;
         this.globalSpecStale = true;
@@ -518,7 +612,8 @@ export class PixelMotion {
       }
       this.globalPending = false;
     }
-    sampleRect(rgba, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.gbuf);
+    if (hasGray) sampleRectGray(f.gray, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.gbuf);
+    else sampleRect(rgba!, f.w, f.h, f.w * 0.5, f.h * 0.5, f.w * 0.5, f.h * 0.5, GLOBAL_N, this.gbuf);
     if (this.hasPrevGbuf && sparseMad(this.gbuf, this.prevGbuf, GLOBAL_N * GLOBAL_N, 5) < 0.0045) {
       // Scene / camera is static (< 1.15/255 avg diff): zero global FFT cost
       this.gdx = 0;
@@ -552,7 +647,11 @@ export class PixelMotion {
     this.local.scaleX = scaleX;
     this.local.scaleY = scaleY;
     if (this.pending) {
-      if (this.prevRgba && this.prevW === f.w && this.prevH === f.h) {
+      if (this.prevGray && this.prevW === f.w && this.prevH === f.h) {
+        sampleRectGray(this.prevGray, f.w, f.h, this.lcx, this.lcy, this.lhx, this.lhy, LOCAL_N, this.prevLbuf);
+        this.hasPrevLbuf = true;
+        this.localSpecStale = true;
+      } else if (this.prevRgba && this.prevW === f.w && this.prevH === f.h) {
         sampleRect(this.prevRgba, f.w, f.h, this.lcx, this.lcy, this.lhx, this.lhy, LOCAL_N, this.prevLbuf);
         this.hasPrevLbuf = true;
         this.localSpecStale = true;
@@ -563,7 +662,8 @@ export class PixelMotion {
       }
       this.pending = false;
     }
-    sampleRect(rgba, f.w, f.h, this.lcx, this.lcy, this.lhx, this.lhy, LOCAL_N, this.lbuf);
+    if (hasGray) sampleRectGray(f.gray, f.w, f.h, this.lcx, this.lcy, this.lhx, this.lhy, LOCAL_N, this.lbuf);
+    else sampleRect(rgba!, f.w, f.h, this.lcx, this.lcy, this.lhx, this.lhy, LOCAL_N, this.lbuf);
     if (this.hasPrevLbuf && sparseMad(this.lbuf, this.prevLbuf, LOCAL_N * LOCAL_N, 4) < 0.005) {
       this.ldx = 0;
       this.ldy = 0;
@@ -585,7 +685,8 @@ export class PixelMotion {
     }
     this.prevLbuf.set(this.lbuf);
     this.hasPrevLbuf = true;
-    this.prevRgba = rgba;
+    this.prevGray = hasGray ? f.gray : null;
+    this.prevRgba = !hasGray ? rgba : null;
     this.prevW = f.w;
     this.prevH = f.h;
   }

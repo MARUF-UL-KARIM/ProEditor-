@@ -289,6 +289,7 @@ export interface State {
   zoom: number;
   snapping: boolean;
   panel: PanelId;
+  panelTick: number;
   mediaTick: number;
   toasts: Toast[];
   jobs: Job[];
@@ -388,6 +389,7 @@ export const useStore = create<State>((set, get) => ({
   zoom: 80,
   snapping: true,
   panel: 'media',
+  panelTick: 0,
   mediaTick: 0,
   toasts: [],
   jobs: [],
@@ -443,7 +445,7 @@ export const useStore = create<State>((set, get) => ({
       return { selection: [...cur] };
     }),
   setZoom: (z) => set({ zoom: clamp(z, 4, 600) }),
-  setPanel: (panel) => set({ panel }),
+  setPanel: (panel) => set((s) => ({ panel, panelTick: s.panelTick + 1 })),
   setCopiedAttrs: (copiedAttrs) => set({ copiedAttrs }),
   setCompareOriginal: (compareOriginal) => set({ compareOriginal }),
   toast: (msg, kind = 'info') => {

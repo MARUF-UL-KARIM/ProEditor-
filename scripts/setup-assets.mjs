@@ -38,20 +38,31 @@ for (const [from, to] of copies) {
   restored++;
 }
 
-// Hosted builds have a size budget for uploaded files; there the app streams these weights from the CDN instead.
-const skipDownloads = !!(process.env.VERCEL || process.env.CI || process.env.OFFCUT_SKIP_MODELS);
+// Hosted web builds have a size budget for uploaded files; there the app streams these weights from the CDN instead.
+// Native APK builds set OFFCUT_BUNDLE_MODELS=1 so all vision/segmentation models ship offline inside the APK.
+const forceDownloads = !!(process.env.OFFCUT_BUNDLE_MODELS && process.env.OFFCUT_BUNDLE_MODELS !== '0');
+const skipDownloads = !forceDownloads && !!(process.env.VERCEL || process.env.CI || process.env.OFFCUT_SKIP_MODELS);
 for (const [url, to, min] of downloads) {
   if (skipDownloads || present(to, min)) continue;
-  try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < min) throw new Error('unexpectedly small file');
-    mkdirSync(dirname(to), { recursive: true });
-    writeFileSync(to, buf);
-    restored++;
-  } catch (e) {
-    console.warn(`[assets] could not fetch ${url.split('/').pop()} (${e.message}) — the app will load it from the CDN at runtime`);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < min) throw new Error('unexpectedly small file');
+      mkdirSync(dirname(to), { recursive: true });
+      writeFileSync(to, buf);
+      restored++;
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (lastErr) {
+    const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+    console.warn(`[assets] could not fetch ${url.split('/').pop()} (${msg}) — the app will load it from the CDN at runtime`);
   }
 }
 

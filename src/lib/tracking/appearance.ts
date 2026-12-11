@@ -194,8 +194,6 @@ export class DepthField {
       depthSharp = new Float32Array(n);
     }
     const gray = depthGray.subarray(0, n);
-    const mag = depthMag.subarray(0, n);
-    const sharp = depthSharp.subarray(0, n);
     for (let y = 0; y < h; y++) {
       const src = ((c.y0 + y) * fw + c.x0) << 2;
       const dst = y * w;
@@ -204,6 +202,35 @@ export class DepthField {
         gray[dst + x] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) * 0.00390625;
       }
     }
+    return DepthField.fromSubGray(gray, w, h, c.x0, c.y0);
+  }
+
+  /** Fast planar-gray equivalent of `DepthField.build` reading 0..255 luma directly. */
+  static buildFromGray(srcGray: Float32Array, fw: number, _fh: number, c: Circle): DepthField | null {
+    const w = c.x1 - c.x0 + 1;
+    const h = c.y1 - c.y0 + 1;
+    if (w < 6 || h < 6) return null;
+    const n = w * h;
+    if (depthGray.length < n) {
+      depthGray = new Float32Array(n);
+      depthMag = new Float32Array(n);
+      depthSharp = new Float32Array(n);
+    }
+    const gray = depthGray.subarray(0, n);
+    for (let y = 0; y < h; y++) {
+      const src = (c.y0 + y) * fw + c.x0;
+      const dst = y * w;
+      for (let x = 0; x < w; x++) {
+        gray[dst + x] = srcGray[src + x] * 0.00390625;
+      }
+    }
+    return DepthField.fromSubGray(gray, w, h, c.x0, c.y0);
+  }
+
+  private static fromSubGray(gray: Float32Array, w: number, h: number, ox: number, oy: number): DepthField {
+    const n = w * h;
+    const mag = depthMag.subarray(0, n);
+    const sharp = depthSharp.subarray(0, n);
     mag.fill(0);
     for (let y = 1; y < h - 1; y++) {
       const o = y * w;
@@ -212,7 +239,6 @@ export class DepthField {
         mag[i] = Math.abs(gray[i + 1] - gray[i - 1]) + Math.abs(gray[i + w] - gray[i - w]);
       }
     }
-    // separable 5-tap box smoothing → a stable local sharpness value
     for (let y = 0; y < h; y++) {
       const o = y * w;
       for (let x = 0; x < w; x++) {
@@ -224,8 +250,8 @@ export class DepthField {
       }
     }
     const f = new DepthField();
-    f.ox = c.x0;
-    f.oy = c.y0;
+    f.ox = ox;
+    f.oy = oy;
     f.w = w;
     f.h = h;
     f.sharp = sharp;

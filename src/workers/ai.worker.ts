@@ -2,17 +2,39 @@
 // On-device speech models. Model weights are fetched once from the Hugging Face hub and cached by the browser;
 // audio and text are processed here, in this worker, and are never uploaded.
 import { env, pipeline } from '@huggingface/transformers';
+import { resolveWasmBase } from '../lib/modelUrl';
 
 const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }) : undefined;
 const isMobileOrTight = /android|iphone|ipad|ipod|mobile/i.test(nav?.userAgent ?? '') || (typeof nav?.deviceMemory === 'number' && nav.deviceMemory <= 4);
 const canThread = typeof self !== 'undefined' && Boolean((self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated) && typeof SharedArrayBuffer !== 'undefined';
 const cpuThreads = !isMobileOrTight && canThread ? Math.min(4, Math.max(1, nav?.hardwareConcurrency ?? 2)) : 1;
 
-const ORT = self.location.origin + '/ort/';
+const ORT_LOCAL = self.location.origin + '/ort/';
+const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0-dev.20250409-89f8206ba4/dist/';
+let ortReady: Promise<string> | null = null;
+function ensureOrtWasm(): Promise<string> {
+  if (!ortReady) {
+    ortReady = resolveWasmBase(ORT_LOCAL, 'ort-wasm-simd-threaded.jsep.wasm', ORT_CDN).then((base) => {
+      if (env.backends.onnx.wasm) {
+        env.backends.onnx.wasm.wasmPaths = base;
+        let sameOrigin = true;
+        try {
+          sameOrigin = new URL(base, self.location.href).origin === self.location.origin;
+        } catch {
+          sameOrigin = false;
+        }
+        env.backends.onnx.wasm.numThreads = sameOrigin ? cpuThreads : 1;
+      }
+      return base;
+    });
+  }
+  return ortReady;
+}
+
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 if (env.backends.onnx.wasm) {
-  env.backends.onnx.wasm.wasmPaths = ORT;
+  env.backends.onnx.wasm.wasmPaths = ORT_LOCAL;
   // Multi-threaded WASM only on isolated desktops; keep 1 thread on mobile/Android 8.1+ to prevent SharedArrayBuffer/pthread OOM aborts.
   env.backends.onnx.wasm.numThreads = cpuThreads;
   env.backends.onnx.wasm.proxy = false;
@@ -272,15 +294,18 @@ function isFatalWasm(err: unknown): boolean {
 
 async function clearTransformersCache() {
   try {
-    if (typeof caches !== 'undefined') await caches.delete('transformers-cache');
+    if (typeof caches !== 'undefined') {
+      await Promise.all([caches.delete('transformers-cache'), caches.delete('kokoro-voices')]);
+    }
   } catch {
     /* ignore cache cleanup failures */
   }
 }
 
 async function loadAsrPipeline(id: number, repo: string) {
+  await ensureOrtWasm();
   const isHeavy = repo.includes('small');
-  const threads = isHeavy && isMobileOrTight ? 1 : cpuThreads;
+  const threads = isHeavy && isMobileOrTight ? 1 : env.backends.onnx.wasm?.numThreads ?? cpuThreads;
   const build = () =>
     pipeline('automatic-speech-recognition', repo, {
       dtype: 'q8',
@@ -506,10 +531,11 @@ function splitText(text: string): string[] {
 }
 
 async function loadTtsModel(id: number) {
+  const wasmBase = await ensureOrtWasm();
   const kokoro = await import('kokoro-js');
   try {
     const kenv = (kokoro as unknown as { env: { wasmPaths: string; numThreads?: number; useBrowserCache?: boolean } }).env;
-    kenv.wasmPaths = ORT;
+    kenv.wasmPaths = wasmBase;
     kenv.numThreads = 1;
   } catch {
     /* older builds have no env export */

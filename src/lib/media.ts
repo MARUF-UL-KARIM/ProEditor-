@@ -58,10 +58,6 @@ async function sniffMediaKind(blob: Blob): Promise<Asset['kind'] | null> {
     if (ascii(0, 3) === 'ID3' || ascii(0, 4) === 'fLaC' || ascii(0, 4) === 'OggS' || ascii(0, 4) === 'caff' || ascii(0, 4) === '.snd' || ascii(0, 5) === '#!AMR') {
       return 'audio';
     }
-    // MP3 / ADTS AAC frame sync (scan up to 16KB for leading padding or sync frame)
-    if ((head[0] === 0xff && (head[1] & 0xe0) === 0xe0) || findMpegAudioOffset(head) >= 0) {
-      return 'audio';
-    }
     if (ascii(0, 4) === 'RIFF' && head.length >= 12) {
       const sub = ascii(8, 4);
       if (sub === 'WAVE') return 'audio';
@@ -84,6 +80,10 @@ async function sniffMediaKind(blob: Blob): Promise<Asset['kind'] | null> {
     // Matroska / WebM EBML
     if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) {
       return 'video';
+    }
+    // ADTS AAC (layer === 0) or chained MP3 frame sync (after ruling out structured containers)
+    if ((head[0] === 0xff && (head[1] & 0xf6) === 0xf0) || findMpegAudioOffset(head) >= 0) {
+      return 'audio';
     }
     const textHead = ascii(0, 64).trimStart().toLowerCase();
     if (textHead.startsWith('<svg') || (textHead.startsWith('<?xml') && textHead.includes('<svg'))) return 'image';

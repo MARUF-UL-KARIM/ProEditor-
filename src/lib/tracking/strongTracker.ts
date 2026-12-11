@@ -126,7 +126,9 @@ export class StrongEdgeTracker {
 
   /** Gray crop around a point (only the neighbourhood of the circle is ever read). */
   private cropAround(f: TrackerFrame, cx: number, cy: number, half: number): Crop | null {
-    if (!f.rgba) return null;
+    const hasGray = f.gray.length >= f.w * f.h;
+    const rgba = hasGray ? null : (f.rgba ?? f.ensureRgba?.() ?? null);
+    if (!hasGray && !rgba) return null;
     const x0 = Math.max(0, Math.floor(cx - half));
     const y0 = Math.max(0, Math.floor(cy - half));
     const x1 = Math.min(f.w, Math.ceil(cx + half));
@@ -136,11 +138,19 @@ export class StrongEdgeTracker {
     if (w < 8 || h < 8) return null;
     if (this.cropGray.length < w * h) this.cropGray = new Float32Array(w * h);
     const img = this.cropGray.subarray(0, w * h);
-    const rgba = f.rgba;
-    for (let y = 0; y < h; y++) {
-      let src = ((y0 + y) * f.w + x0) << 2;
-      const dst = y * w;
-      for (let x = 0; x < w; x++, src += 4) img[dst + x] = (77 * rgba[src] + 150 * rgba[src + 1] + 29 * rgba[src + 2]) * 0.00390625;
+    if (hasGray) {
+      const gray = f.gray;
+      for (let y = 0; y < h; y++) {
+        const src = (y0 + y) * f.w + x0;
+        const dst = y * w;
+        for (let x = 0; x < w; x++) img[dst + x] = gray[src + x] * 0.00390625;
+      }
+    } else {
+      for (let y = 0; y < h; y++) {
+        let src = ((y0 + y) * f.w + x0) << 2;
+        const dst = y * w;
+        for (let x = 0; x < w; x++, src += 4) img[dst + x] = (77 * rgba![src] + 150 * rgba![src + 1] + 29 * rgba![src + 2]) * 0.00390625;
+      }
     }
     return { w, h, x0, y0, img };
   }
@@ -157,10 +167,12 @@ export class StrongEdgeTracker {
 
   /** Colour + depth agreement of a circle with what the tracker remembers. Everything is read inside the circle. */
   private appearanceAt(f: TrackerFrame, quad: ArrayLike<number>, cachedField?: DepthField | null): number {
-    if (!f.rgba || !this.hasMem) return 0;
+    if (!this.hasMem) return 0;
+    const rgba = f.rgba ?? f.ensureRgba?.() ?? null;
+    if (!rgba) return 0;
     const c = circleOf(quad, f.w, f.h);
     if (!c) return 0;
-    if (sampleColorSig(f.rgba, f.w, f.h, c, this.sigTmp) < 6) return 0;
+    if (sampleColorSig(rgba, f.w, f.h, c, this.sigTmp) < 6) return 0;
     const cs = colorSim(this.sigTmp, this.memColor);
     const aligned =
       cachedField &&
@@ -168,7 +180,11 @@ export class StrongEdgeTracker {
       Math.abs(cachedField.oy - c.y0) <= 2 &&
       Math.abs(cachedField.w - (c.x1 - c.x0 + 1)) <= 2 &&
       Math.abs(cachedField.h - (c.y1 - c.y0 + 1)) <= 2;
-    const field = aligned ? cachedField : DepthField.build(f.rgba, f.w, f.h, c);
+    const field = aligned
+      ? cachedField
+      : f.gray.length >= f.w * f.h
+        ? DepthField.buildFromGray(f.gray, f.w, f.h, c)
+        : DepthField.build(rgba, f.w, f.h, c);
     if (!field) return cs;
     depthSignature(field, c, this.depthTmp);
     return 0.68 * cs + 0.32 * depthSim(this.depthTmp, this.memDepth);
@@ -176,11 +192,12 @@ export class StrongEdgeTracker {
 
   /** Remember what the target looks like (colour + depth + structure). `blend` 1 = replace, small = adapt. */
   private learn(f: TrackerFrame, quad: ArrayLike<number>, blend: number, cachedField?: DepthField | null) {
-    if (!f.rgba) return;
+    const rgba = f.rgba ?? f.ensureRgba?.() ?? null;
+    if (!rgba) return;
     const c = circleOf(quad, f.w, f.h);
     if (!c) return;
     const fresh = !this.hasMem || blend >= 1;
-    if (sampleColorSig(f.rgba, f.w, f.h, c, this.sigTmp) >= 6) {
+    if (sampleColorSig(rgba, f.w, f.h, c, this.sigTmp) >= 6) {
       if (fresh) this.memColor.set(this.sigTmp);
       else for (let i = 0; i < SIG_BINS; i++) this.memColor[i] += (this.sigTmp[i] - this.memColor[i]) * blend;
     }
@@ -190,7 +207,11 @@ export class StrongEdgeTracker {
       Math.abs(cachedField.oy - c.y0) <= 2 &&
       Math.abs(cachedField.w - (c.x1 - c.x0 + 1)) <= 2 &&
       Math.abs(cachedField.h - (c.y1 - c.y0 + 1)) <= 2;
-    const field = aligned ? cachedField : DepthField.build(f.rgba, f.w, f.h, c);
+    const field = aligned
+      ? cachedField
+      : f.gray.length >= f.w * f.h
+        ? DepthField.buildFromGray(f.gray, f.w, f.h, c)
+        : DepthField.build(rgba, f.w, f.h, c);
     if (field && depthSignature(field, c, this.depthTmp) > 0) {
       if (fresh) this.memDepth.set(this.depthTmp);
       else for (let i = 0; i < DEPTH_LEN; i++) this.memDepth[i] += (this.depthTmp[i] - this.memDepth[i]) * blend;
@@ -219,7 +240,8 @@ export class StrongEdgeTracker {
    * it when available. Spots that already failed are skipped, so the same mistake is not repeated.
    */
   private async reacquire(f: TrackerFrame): Promise<number[] | null> {
-    if (!f.rgba || !this.hasMem) return null;
+    const rgba = f.rgba ?? f.ensureRgba?.() ?? null;
+    if (!rgba || !this.hasMem) return null;
     const size = this.refSize;
     const step = Math.max(8, size * 0.4);
     const half = size * 0.5;
@@ -231,7 +253,7 @@ export class StrongEdgeTracker {
         const pen = this.ledger.penalty(cx, cy, this.frameNo);
         if (pen >= 0.75) continue;
         const c = circleAt(cx, cy, half, f.w, f.h);
-        if (!c || sampleColorSig(f.rgba, f.w, f.h, c, this.sigTmp, 7) < 6) continue;
+        if (!c || sampleColorSig(rgba, f.w, f.h, c, this.sigTmp, 7) < 6) continue;
         const s = colorSim(this.sigTmp, this.memColor) * (1 - pen * 0.6);
         if (s < floor) continue;
         cands.push({ x: cx, y: cy, s });
@@ -242,21 +264,25 @@ export class StrongEdgeTracker {
 
     let best: Candidate | null = null;
     let bestScore = 0;
+    let bestTpl = 1;
     for (let k = 0; k < Math.min(3, cands.length); k++) {
       const cd = cands[k];
       const quad = rectQuad(cd.x, cd.y, size, size, 0);
       const app = this.appearanceAt(f, quad);
       let score = 0.55 * cd.s + 0.45 * app;
+      let tpl = 1;
       if (this.memTplOk) {
         const p = this.patchAt(f, quad);
-        score = p ? 0.4 * cd.s + 0.3 * app + 0.3 * Math.max(0, correlate(p, this.memTpl)) : score * 0.8;
+        tpl = p ? correlate(p, this.memTpl) : 0;
+        score = p ? 0.4 * cd.s + 0.3 * app + 0.3 * Math.max(0, tpl) : score * 0.8;
       }
       if (score > bestScore) {
         bestScore = score;
         best = cd;
+        bestTpl = tpl;
       }
     }
-    if (!best || bestScore < 0.5 + 0.05 * Math.min(3, this.relockFails)) {
+    if (!best || bestScore < 0.5 + 0.05 * Math.min(3, this.relockFails) || (!this.nano && this.memTplOk && bestTpl < 0.28)) {
       // (a merely weak candidate is not a mistake — only a lock that failed again is noted in the ledger)
       return null;
     }
@@ -378,7 +404,7 @@ export class StrongEdgeTracker {
       this.edge.hint(this.vx, this.vy);
     }
 
-    const e = this.edge.step(f, this.nano ? { skipTemplateRescue: true } : undefined);
+    const e = this.edge.step(f);
     const ex = quadCx(e.quad);
     const ey = quadCy(e.quad);
     const esz = quadSize(e.quad);
@@ -388,20 +414,20 @@ export class StrongEdgeTracker {
     const edgeSpeed = Math.hypot(ex - this.lastX, ey - this.lastY);
     const locked = e.state === 0 && !e.lost && this.distrust === 0;
 
-    // Consult the object tracker immediately whenever edges face fast motion, blur, shake, disagreement,
-    // low confidence, or loss; on rock-solid calm frames, keep it synced lazily and check every 4th frame.
+    // Consult the object tracker immediately whenever edges face fast motion/low NCC, blur, shake, disagreement,
+    // low confidence, or loss; on rock-solid calm frames, keep it synced cleanly in planar gray and check every 14th frame.
     let o: StepOut | null = null;
     if (this.nano) {
       const needNano =
         !locked ||
-        e.conf < 0.78 ||
-        edgeNcc < 0.60 ||
-        edgeSpeed > Math.max(8, this.refSize * 0.14) ||
-        (shakeMag > 8.5 && (e.conf < 0.80 || edgeNcc < 0.62)) ||
+        e.conf < 0.64 ||
+        edgeNcc < 0.46 ||
+        (edgeSpeed > Math.max(14, this.refSize * 0.45) && edgeNcc < 0.56) ||
+        (shakeMag > 10.0 && (e.conf < 0.72 || edgeNcc < 0.54)) ||
         this.disagree > 0 ||
         this.distrust > 0 ||
         !this.nanoLock ||
-        this.frameNo % 4 === 0;
+        this.frameNo % 14 === 0;
 
       if (needNano) {
         try {
@@ -502,8 +528,8 @@ export class StrongEdgeTracker {
         this.nanoDisagree = 0;
       }
 
-      // Quality guard: check every frame when shaky/weak/low-NCC, or every 2nd frame otherwise, reusing edge DepthField
-      if (this.frameNo % 2 === 0 || out.conf < 0.65 || edgeNcc < 0.45) {
+      // Quality guard: check every 4th frame or when weak/low-NCC, reusing edge DepthField
+      if (this.frameNo % 4 === 0 || out.conf < 0.65 || edgeNcc < 0.45) {
         const cached = usedEdgeField ? this.edge.lastDepth : null;
         const look = this.appearanceAt(f, out.quad, cached);
         if (look >= 0.72 && out.conf >= 0.65 && edgeNcc >= 0.55) this.learn(f, out.quad, 0.05, cached);

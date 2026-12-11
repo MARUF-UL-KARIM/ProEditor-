@@ -12,7 +12,18 @@ import { runtime } from '../runtime';
 import { ensureSegmenter, segmentStill, segmenterState } from '../segmenter';
 import { getState } from '../store';
 import { once } from '../util';
-import { disposeTracker, initTracker, stepTracker, warmObjectTracker, type MaskPayload, type StepResult } from './client';
+import {
+  cancelWorkerClip,
+  disposeTracker,
+  initTracker,
+  runClipInWorker,
+  stepTracker,
+  warmObjectTracker,
+  type MaskPayload,
+  type StepResult,
+  type WorkerAlignSpec,
+  type WorkerClipProgress,
+} from './client';
 import { sampleEdgePreview } from './edgePreview';
 import { analysisSize, openFrameSource, snapshotVideoFrame, type FrameAlign, type FrameSource } from './frames';
 import { quadCx, quadCy, quadSize } from './math';
@@ -71,7 +82,46 @@ export function stopTracking() {
   const ui = trackState();
   if (ui.phase === 'analyzing' || ui.phase === 'preparing') {
     cancel = true;
+    cancelWorkerClip();
     ui.patch({ phase: 'stopping', status: 'Stopping…' });
+  }
+}
+
+function makePreviewCanvas(w: number, h: number) {
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const imgData = ctx ? ctx.createImageData(w, h) : null;
+  return {
+    canvas,
+    paint(buf: ArrayBuffer | undefined) {
+      if (!buf || !ctx || !imgData) return;
+      imgData.data.set(new Uint8ClampedArray(buf));
+      ctx.putImageData(imgData, 0, 0);
+    },
+  };
+}
+
+function appendWorkerBatch(
+  live: LiveTrack,
+  batch: { t?: number[]; q?: number[]; c?: number[]; s?: (0 | 1)[]; p?: number[] },
+  minT = -Infinity,
+) {
+  if (!batch.t?.length) return;
+  const bt = batch.t;
+  const bq = batch.q ?? [];
+  const bc = batch.c ?? [];
+  const bs = batch.s ?? [];
+  const bp = batch.p ?? [];
+  for (let i = 0; i < bt.length; i++) {
+    if (bt[i] <= minT) continue;
+    live.t.push(bt[i]);
+    const qBase = i * 8;
+    for (let k = 0; k < 8; k++) live.q.push(bq[qBase + k]);
+    live.c.push(bc[i]);
+    live.s.push(bs[i]);
+    if (live.p) live.p.push(bp[i * 2] ?? 0, bp[i * 2 + 1] ?? 0);
   }
 }
 
@@ -150,13 +200,14 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
 
   let activeSettings = settings;
   let align: FrameAlign | undefined;
+  const rt = runtime.get(asset.id);
+  const { w: anaW, h: anaH } = analysisSize(asset, settings.resolution);
   try {
     if (!run.from && !clip.reversed) {
       const previewEl = engine.videoFor(clipId);
       if (previewEl) {
         if (previewEl.seeking) await once(previewEl, ['seeked', 'error'], 1200);
         if (previewEl.readyState < 2) await once(previewEl, ['loadeddata', 'canplay', 'seeked', 'error'], 800);
-        const { w: anaW, h: anaH } = analysisSize(asset, settings.resolution);
         const snap = snapshotVideoFrame(previewEl, anaW, anaH);
         if (snap) {
           const ct = previewEl.currentTime;
@@ -179,7 +230,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
         console.warn('object tracker load failed, falling back to flow', e);
         activeSettings = effectiveSettings({ ...activeSettings, tracker: 'flow', flowMode: 'advanced' });
       }
-    } else if (activeSettings.edgeTrack && activeSettings.strongTracker) {
+    } else if (activeSettings.edgeTrack && activeSettings.strongTracker && (useMask || typeof VideoDecoder === 'undefined')) {
       // Overlap ONNX WASM/NanoTrack warmup with mask prep + clip decode open
       warmStrongPromise = warmObjectTracker().catch(() => undefined);
     }
@@ -191,19 +242,107 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
         st.toast('Tracking masks are unavailable. Continuing without a mask.', 'error');
       }
     }
-    ui.patch({ status: 'Opening the clip…' });
-    source = await openFrameSource(asset, srcStart, settings.resolution, align);
-    if (warmStrongPromise) await warmStrongPromise;
-    const t0 = await source.next();
-    if (t0 === null) throw new Error('No frames could be read from this clip');
-    source.syncCanvas?.();
-    engine.setTrackingFrame(clipId, source.canvas);
-    frameDuration = source.frameDuration;
-    const maskOf = (src: FrameSource): MaskPayload | null => {
-      if (!useMask) return null;
-      src.syncCanvas?.();
-      return segmentStill(src.canvas);
-    };
+
+    let ranWorkerClip = false;
+    if (!semantic && !useMask && typeof VideoDecoder !== 'undefined' && rt) {
+      ui.patch({ status: 'Opening the clip…' });
+      const preview = makePreviewCanvas(anaW, anaH);
+      const workerAlign: WorkerAlignSpec | undefined = align
+        ? {
+            refData: align.ref.data.slice().buffer,
+            refW: align.ref.width,
+            refH: align.ref.height,
+            aroundSec: align.aroundSec,
+            anchorSec: align.anchorSec,
+            roi: align.roi,
+          }
+        : undefined;
+      try {
+        const res = await runClipInWorker(
+          {
+            file: rt.file,
+            w: anaW,
+            h: anaH,
+            srcStart,
+            limit,
+            settings: activeSettings,
+            quad: region,
+            align: workerAlign,
+          },
+          (msg: WorkerClipProgress) => {
+            if (msg.init) {
+              live = {
+                clipId,
+                t: [msg.t0!],
+                q: region.slice(),
+                c: [1],
+                s: [0],
+                p: [0, 0],
+                roi: region.slice(),
+                points: msg.points ?? null,
+                state: 0,
+              };
+              preview.paint(msg.previewRgba);
+              engine.setTrackingFrame(clipId, preview.canvas);
+              engine.invalidate();
+              ui.patch({ phase: 'analyzing', status: settings.edgeTrack ? 'Edge tracking' : 'Analyzing', live, tick: 1 });
+              return;
+            }
+            if (!live) return;
+            appendWorkerBatch(live, msg);
+            if (msg.roi) live.roi = msg.roi;
+            if (msg.points !== undefined) live.points = msg.points;
+            if (msg.state !== undefined) live.state = msg.state;
+            if (msg.previewRgba) {
+              preview.paint(msg.previewRgba);
+              engine.invalidate();
+            }
+            useTrack.setState((s) => ({
+              tick: s.tick + 1,
+              frames: live!.t.length - 1,
+              progress: msg.progress ?? s.progress,
+              speed: msg.fps ?? s.speed,
+              status: msg.state ? 'Searching' : settings.edgeTrack ? 'Edge tracking' : 'Analyzing',
+            }));
+          },
+        );
+        const curLive = live as LiveTrack | null;
+        if (res.edgeInitFailed) {
+          edgeInitFailed = true;
+        } else if (curLive) {
+          appendWorkerBatch(curLive, res);
+          curLive.roi = res.roi;
+          curLive.points = res.points;
+          curLive.state = res.state;
+          frameDuration = res.frameDuration || frameDuration;
+          lost = res.lost;
+        }
+        ranWorkerClip = true;
+      } catch (workerErr) {
+        const code = (workerErr as { code?: string })?.code;
+        if (code === 'fallback-main-source' && !live) {
+          engine.setTrackingFrame(clipId, null);
+        } else {
+          const msg = workerErr instanceof Error ? workerErr.message : String(workerErr);
+          throw new Error(MESSAGES[msg] ?? msg);
+        }
+      }
+    }
+
+    if (!ranWorkerClip && !cancel) {
+      ui.patch({ status: 'Opening the clip…' });
+      source = await openFrameSource(asset, srcStart, settings.resolution, align);
+      if (warmStrongPromise) await warmStrongPromise;
+      const t0 = await source.next();
+      if (t0 === null) throw new Error('No frames could be read from this clip');
+      source.syncCanvas?.();
+      engine.setTrackingFrame(clipId, source.canvas);
+      frameDuration = source.frameDuration;
+      const maskOf = (src: FrameSource): MaskPayload | null => {
+        if (!useMask) return null;
+        src.syncCanvas?.();
+        return segmentStill(src.canvas);
+      };
 
     let tracker: SemanticTracker | null = null;
     let first: StepResult | null = null;
@@ -362,6 +501,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
       }
       frameDuration = source.frameDuration || frameDuration;
     }
+    }
   } catch (e) {
     failure = e instanceof Error ? e.message : String(e);
   } finally {
@@ -376,17 +516,117 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
     try {
       if (edgeInitFailed) {
         // Edge detection couldn't start at all on frame 0 → run Normal Tracking over the entire range
-        let fbSource: FrameSource | null = null;
-        try {
-          ui.patch({ phase: 'analyzing', status: 'Normal tracking (no edges)…', progress: 0 });
-          fbSource = await openFrameSource(asset, srcStart, settings.resolution, align);
-          const t0 = await fbSource.next();
-          if (t0 === null) throw new Error('No frames could be read from this clip');
-          fbSource.syncCanvas?.();
-          engine.setTrackingFrame(clipId, fbSource.canvas);
-          const m0 = useMask ? segmentStill(fbSource.canvas) : null;
-          const fb = await initNormalFallback(settings, region, fbSource.read(), m0);
-          if (fb.error) throw new Error(MESSAGES[fb.error] ?? fb.error);
+        let fbWorkerDone = false;
+        if (!useMask && typeof VideoDecoder !== 'undefined' && rt) {
+          const preview = makePreviewCanvas(anaW, anaH);
+          let normalPref = effectiveSettings({ ...settings, edgeTrack: false, flowMode: 'advanced' });
+          if (normalPref.tracker === 'object') {
+            try {
+              await warmObjectTracker();
+            } catch {
+              normalPref = effectiveSettings({ ...settings, edgeTrack: false, tracker: 'flow', flowMode: 'advanced', shape: 'circle' });
+            }
+          }
+          const tryWorkerFb = async (fbSettings: TrackSettings) => {
+            const workerAlign: WorkerAlignSpec | undefined = align
+              ? {
+                  refData: align.ref.data.slice().buffer,
+                  refW: align.ref.width,
+                  refH: align.ref.height,
+                  aroundSec: align.aroundSec,
+                  anchorSec: align.anchorSec,
+                  roi: align.roi,
+                }
+              : undefined;
+            const res = await runClipInWorker(
+              { file: rt.file, w: anaW, h: anaH, srcStart, limit, settings: fbSettings, quad: region, align: workerAlign },
+              (msg: WorkerClipProgress) => {
+                if (msg.init) {
+                  live = {
+                    clipId,
+                    t: [msg.t0!],
+                    q: region.slice(),
+                    c: [1],
+                    s: [0],
+                    p: [0, 0],
+                    roi: region.slice(),
+                    points: msg.points ?? null,
+                    state: 0,
+                  };
+                  preview.paint(msg.previewRgba);
+                  engine.setTrackingFrame(clipId, preview.canvas);
+                  engine.invalidate();
+                  ui.patch({ phase: 'analyzing', status: 'Normal tracking', live, tick: 1 });
+                  return;
+                }
+                if (!live) return;
+                appendWorkerBatch(live, msg);
+                if (msg.roi) live.roi = msg.roi;
+                if (msg.points !== undefined) live.points = msg.points;
+                if (msg.state !== undefined) live.state = msg.state;
+                if (msg.previewRgba) {
+                  preview.paint(msg.previewRgba);
+                  engine.invalidate();
+                }
+                useTrack.setState((s) => ({
+                  tick: s.tick + 1,
+                  frames: live!.t.length - 1,
+                  progress: msg.progress ?? s.progress,
+                  speed: msg.fps ?? s.speed,
+                  status: msg.state ? 'Searching' : 'Normal tracking',
+                }));
+              },
+            );
+            const curLive = live as LiveTrack | null;
+            if (curLive) {
+              appendWorkerBatch(curLive, res);
+              curLive.roi = res.roi;
+              curLive.points = res.points;
+              curLive.state = res.state;
+              frameDuration = res.frameDuration || frameDuration;
+              lost = res.lost;
+            }
+          };
+          try {
+            ui.patch({ phase: 'analyzing', status: 'Normal tracking (no edges)…', progress: 0 });
+            try {
+              await tryWorkerFb(normalPref);
+              fbWorkerDone = true;
+            } catch (err1) {
+              if ((err1 as { code?: string })?.code === 'fallback-main-source' && !live) {
+                throw err1;
+              }
+              if (!live && normalPref.tracker !== 'flow') {
+                const flowFallback = effectiveSettings({ ...settings, edgeTrack: false, tracker: 'flow', flowMode: 'advanced', shape: 'circle' });
+                await tryWorkerFb(flowFallback);
+                fbWorkerDone = true;
+              } else {
+                throw err1;
+              }
+            }
+          } catch (fbErr) {
+            if ((fbErr as { code?: string })?.code === 'fallback-main-source' && !live) {
+              engine.setTrackingFrame(clipId, null);
+            } else {
+              const msg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+              throw new Error(MESSAGES[msg] ?? msg);
+            }
+          } finally {
+            engine.setTrackingFrame(clipId, null);
+          }
+        }
+        if (!fbWorkerDone && !cancel) {
+          let fbSource: FrameSource | null = null;
+          try {
+            ui.patch({ phase: 'analyzing', status: 'Normal tracking (no edges)…', progress: 0 });
+            fbSource = await openFrameSource(asset, srcStart, settings.resolution, align);
+            const t0 = await fbSource.next();
+            if (t0 === null) throw new Error('No frames could be read from this clip');
+            fbSource.syncCanvas?.();
+            engine.setTrackingFrame(clipId, fbSource.canvas);
+            const m0 = useMask ? segmentStill(fbSource.canvas) : null;
+            const fb = await initNormalFallback(settings, region, fbSource.read(), m0);
+            if (fb.error) throw new Error(MESSAGES[fb.error] ?? fb.error);
 
           live = { clipId, t: [t0], q: region.slice(), c: [1], s: [0], p: [0, 0], roi: region.slice(), points: fb.points, state: 0 };
           ui.patch({ phase: 'analyzing', status: 'Normal tracking', live, tick: 1 });
@@ -439,10 +679,11 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
             }
             if (!wantUi && n % 4 === 0) await uiYield();
           }
-        } finally {
-          engine.setTrackingFrame(clipId, null);
-          fbSource?.dispose();
-          disposeTracker();
+          } finally {
+            engine.setTrackingFrame(clipId, null);
+            fbSource?.dispose();
+            disposeTracker();
+          }
         }
       } else if (live && live.t.length >= 1) {
         // 1. Identify internal missed gaps (s[k] === 1 bounded by valid s === 0 anchors)
@@ -615,18 +856,88 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
           if (live.p) live.p.length = (lastGood + 1) * 2;
           lost = false;
 
-          let tailSource: FrameSource | null = null;
-          try {
-            ui.patch({ status: 'Normal tracking missed parts…' });
-            const anchorQuad = live.q.slice(lastGood * 8, lastGood * 8 + 8);
-            tailSource = await openFrameSource(asset, lastGoodT, settings.resolution);
-            let tt = await tailSource.next();
-            while (tt !== null && tt < lastGoodT - frameDuration * 0.5) {
-              tt = await tailSource.next();
+          let tailWorkerDone = false;
+          const anchorQuad = live.q.slice(lastGood * 8, lastGood * 8 + 8);
+          if (!useMask && typeof VideoDecoder !== 'undefined' && rt) {
+            const preview = makePreviewCanvas(anaW, anaH);
+            let normalPref = effectiveSettings({ ...settings, edgeTrack: false, flowMode: 'advanced' });
+            if (normalPref.tracker === 'object') {
+              try {
+                await warmObjectTracker();
+              } catch {
+                normalPref = effectiveSettings({ ...settings, edgeTrack: false, tracker: 'flow', flowMode: 'advanced', shape: 'circle' });
+              }
             }
-            if (tt !== null) {
-              tailSource.syncCanvas?.();
-              engine.setTrackingFrame(clipId, tailSource.canvas);
+            const tryTailWorker = async (tailSettings: TrackSettings) => {
+              let appendedAny = false;
+              const res = await runClipInWorker(
+                { file: rt.file, w: anaW, h: anaH, srcStart: lastGoodT, limit, settings: tailSettings, quad: anchorQuad },
+                (msg: WorkerClipProgress) => {
+                  if (msg.init) {
+                    preview.paint(msg.previewRgba);
+                    engine.setTrackingFrame(clipId, preview.canvas);
+                    engine.invalidate();
+                    return;
+                  }
+                  const before = live!.t.length;
+                  appendWorkerBatch(live!, msg, lastGoodT + 1e-4);
+                  if (live!.t.length > before) appendedAny = true;
+                  if (msg.roi) live!.roi = msg.roi;
+                  if (msg.points !== undefined) live!.points = msg.points;
+                  if (msg.state !== undefined) live!.state = msg.state;
+                  if (msg.previewRgba) {
+                    preview.paint(msg.previewRgba);
+                    engine.invalidate();
+                  }
+                  useTrack.setState((s) => ({
+                    tick: s.tick + 1,
+                    frames: live!.t.length - 1,
+                    progress: Math.min(1, ((live!.t[live!.t.length - 1] ?? lastGoodT) - srcStart) / (limit - srcStart)),
+                    speed: msg.fps ?? s.speed,
+                    status: msg.state ? 'Searching' : 'Normal tracking missed parts',
+                  }));
+                },
+              );
+              appendWorkerBatch(live!, res, lastGoodT + 1e-4);
+              if (appendedAny || res.t.some((t) => t > lastGoodT + 1e-4)) {
+                live!.roi = res.roi;
+                live!.points = res.points;
+                live!.state = res.state;
+                lost = res.lost;
+              }
+            };
+            try {
+              ui.patch({ status: 'Normal tracking missed parts…' });
+              try {
+                await tryTailWorker(normalPref);
+                tailWorkerDone = true;
+              } catch (err1) {
+                if ((err1 as { code?: string })?.code === 'fallback-main-source') throw err1;
+                if (normalPref.tracker !== 'flow') {
+                  const flowFallback = effectiveSettings({ ...settings, edgeTrack: false, tracker: 'flow', flowMode: 'advanced', shape: 'circle' });
+                  await tryTailWorker(flowFallback);
+                  tailWorkerDone = true;
+                }
+              }
+            } catch {
+              engine.setTrackingFrame(clipId, null);
+            } finally {
+              engine.setTrackingFrame(clipId, null);
+            }
+          }
+
+          let tailSource: FrameSource | null = null;
+          if (!tailWorkerDone && !cancel) {
+            try {
+              ui.patch({ status: 'Normal tracking missed parts…' });
+              tailSource = await openFrameSource(asset, lastGoodT, settings.resolution);
+              let tt = await tailSource.next();
+              while (tt !== null && tt < lastGoodT - frameDuration * 0.5) {
+                tt = await tailSource.next();
+              }
+              if (tt !== null) {
+                tailSource.syncCanvas?.();
+                engine.setTrackingFrame(clipId, tailSource.canvas);
               const m0 = useMask ? segmentStill(tailSource.canvas) : null;
               const fb = await initNormalFallback(settings, anchorQuad, tailSource.read(), m0);
               if (!fb.error) {
@@ -689,6 +1000,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
             engine.setTrackingFrame(clipId, null);
             tailSource?.dispose();
             disposeTracker();
+          }
           }
         }
       }

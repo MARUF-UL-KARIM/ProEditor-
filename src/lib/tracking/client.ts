@@ -23,11 +23,69 @@ export interface MaskPayload {
   h: number;
 }
 
+export interface WorkerAlignSpec {
+  refData: ArrayBuffer;
+  refW: number;
+  refH: number;
+  aroundSec: number;
+  anchorSec: number;
+  roi?: [number, number, number, number];
+}
+
+export interface WorkerClipProgress {
+  init?: boolean;
+  t0?: number;
+  t?: number[];
+  q?: number[];
+  c?: number[];
+  s?: (0 | 1)[];
+  p?: number[];
+  roi?: number[];
+  points?: Float32Array | null;
+  state?: 0 | 1;
+  fps?: number;
+  progress?: number;
+  previewRgba?: ArrayBuffer;
+}
+
+export interface WorkerClipResult {
+  edgeInitFailed?: boolean;
+  t: number[];
+  q: number[];
+  c: number[];
+  s: (0 | 1)[];
+  p: number[];
+  roi: number[];
+  points: Float32Array | null;
+  state: 0 | 1;
+  frameDuration: number;
+  lost: boolean;
+  canceled: boolean;
+}
+
+export interface WorkerClipParams {
+  file: Blob;
+  w: number;
+  h: number;
+  srcStart: number;
+  limit: number;
+  settings: TrackSettings;
+  quad: number[];
+  align?: WorkerAlignSpec;
+}
+
 export const MODEL_BASE = '/models/tracking/';
 
 let worker: Worker | null = null;
 let seq = 0;
-const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+const pending = new Map<
+  number,
+  {
+    resolve: (v: Record<string, unknown>) => void;
+    reject: (e: Error) => void;
+    onProgress?: (msg: WorkerClipProgress) => void;
+  }
+>();
 
 function getWorker(): Worker {
   if (!worker) {
@@ -35,6 +93,10 @@ function getWorker(): Worker {
     worker.onmessage = (e: MessageEvent) => {
       const p = pending.get(e.data.id);
       if (!p) return;
+      if (e.data.type === 'clipProgress') {
+        p.onProgress?.(e.data as WorkerClipProgress);
+        return;
+      }
       pending.delete(e.data.id);
       p.resolve(e.data);
     };
@@ -47,10 +109,14 @@ function getWorker(): Worker {
   return worker;
 }
 
-function call(msg: Record<string, unknown>, transfer: Transferable[] = []): Promise<Record<string, unknown>> {
+function call(
+  msg: Record<string, unknown>,
+  transfer: Transferable[] = [],
+  onProgress?: (msg: WorkerClipProgress) => void,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const id = ++seq;
-    pending.set(id, { resolve, reject });
+    pending.set(id, { resolve, reject, onProgress });
     getWorker().postMessage({ id, ...msg }, transfer);
   });
 }
@@ -89,6 +155,41 @@ export async function stepTracker(frame: ImageData, mask?: MaskPayload | null): 
   const r = await call(msg, [data]);
   if (!r.ok) throw new Error(String(r.error));
   return r.result as StepResult;
+}
+
+/** Run the full non-semantic clip decode + tracking pipeline natively inside the worker with zero per-frame IPC. */
+export async function runClipInWorker(
+  params: WorkerClipParams,
+  onProgress?: (msg: WorkerClipProgress) => void,
+): Promise<WorkerClipResult> {
+  const transfer: Transferable[] = [];
+  if (params.align?.refData) transfer.push(params.align.refData);
+  const r = await call(
+    {
+      type: 'runClip',
+      file: params.file,
+      w: params.w,
+      h: params.h,
+      srcStart: params.srcStart,
+      limit: params.limit,
+      settings: params.settings,
+      quad: params.quad,
+      align: params.align,
+      modelBase: base(),
+    },
+    transfer,
+    onProgress,
+  );
+  if (!r.ok) {
+    const err = new Error(String(r.error || 'Worker clip tracking failed')) as Error & { code?: string };
+    if (r.code) err.code = String(r.code);
+    throw err;
+  }
+  return r.result as WorkerClipResult;
+}
+
+export function cancelWorkerClip() {
+  if (worker) worker.postMessage({ id: 0, type: 'cancel' });
 }
 
 export function disposeTracker() {

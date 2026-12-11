@@ -412,6 +412,79 @@ async function main() {
     if (rSmooth12.meanErr > 1.5 || rSmooth12.wrong > 0 || rSmooth12.msPerFrame >= 50) throw new Error(`Smooth 12px failed speed/accuracy SLA: ${JSON.stringify(rSmooth12)}`);
     if (rShaky12.meanErr > 2.0 || rShaky12.jitter > 1.5 || rShaky12.wrong > 0 || rShaky12.msPerFrame >= 50) throw new Error(`Shaky 12px failed glue/speed SLA: ${JSON.stringify(rShaky12)}`);
     if (rShaky16.meanErr > 2.0 || rShaky16.jitter > 1.5 || rShaky16.wrong > 0 || rShaky16.msPerFrame >= 50) throw new Error(`Shaky 16px failed glue/speed SLA: ${JSON.stringify(rShaky16)}`);
+
+    // Planar YUV luma fast-path (simulates worker WebCodecs zero-copy gray + lazy ensureRgba, pre-decoded outside timer)
+    const toLuma = (rgba: Uint8ClampedArray, w: number, h: number) => {
+      const g = new Float32Array(w * h);
+      for (let i = 0; i < g.length; i++) {
+        const p = i << 2;
+        g[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) * 0.00390625;
+      }
+      return g;
+    };
+    const accelFast: Pose[] = Array.from({ length: 90 }, (_, i) => ({
+      x: 120 + i * 2.2 + 0.08 * i * i,
+      y: 270 + Math.sin(i / 7) * 55,
+    }));
+    const accelTiny: Pose[] = Array.from({ length: 90 }, (_, i) => ({
+      x: 160 + i * 1.6 + 0.05 * i * i,
+      y: 260 + Math.cos(i / 8) * 38,
+    }));
+    const runPlanar = async (
+      label: string,
+      make: () => {
+        init(f: TrackerFrame, q: number[]): string | null | Promise<string | null>;
+        step(f: TrackerFrame): StepOut | Promise<StepOut>;
+      },
+      poses: Pose[],
+      quad: number[],
+      rad: number,
+    ) => {
+      const pre = poses.map((p) => {
+        const rgba = renderSize(p, rad, HW, HH, bgHi);
+        const gray = toLuma(rgba, HW, HH);
+        return { gray, rgba };
+      });
+      const frameFor = (idx: number): TrackerFrame => ({
+        w: HW,
+        h: HH,
+        gray: pre[idx].gray,
+        pyr: [],
+        rgba: null,
+        ensureRgba: () => pre[idx].rgba,
+        mask: null,
+      });
+      const tr = make();
+      const err = await tr.init({ ...frameFor(0), rgba: pre[0].rgba }, quad);
+      if (err) throw new Error(`${label}: init failed (${err})`);
+      let sum = 0;
+      let locked = 0;
+      let wrong = 0;
+      const t0 = performance.now();
+      for (let i = 1; i < poses.length; i++) {
+        const out = await tr.step(frameFor(i));
+        if (out.state === 0 && !out.lost) {
+          locked++;
+          const e = Math.hypot(quadCx(out.quad) - poses[i].x, quadCy(out.quad) - poses[i].y);
+          sum += e;
+          if (e > Math.max(4.5, rad * 0.54)) wrong++;
+        }
+      }
+      const ms = (performance.now() - t0) / (poses.length - 1);
+      const meanErr = locked ? sum / locked : NaN;
+      console.log(`${label.padEnd(34)} locked ${String(locked).padStart(3)}/${poses.length - 1}  mean ${meanErr.toFixed(2)}px  wrong ${wrong}  ${ms.toFixed(2)}ms (${(1000 / Math.max(0.05, ms)).toFixed(0)}fps)`);
+      return { locked, total: poses.length - 1, meanErr, wrong, msPerFrame: ms };
+    };
+
+    console.log(`\n== 960x540 Planar-Gray Fast Path & Small Accelerating Targets ==`);
+    const pPt = await runPlanar('PointTracker 540p 12px accel', () => new PointTracker(flowOpts), accelTiny, Q12(accelTiny[0]), 6);
+    const pEdge = await runPlanar('EdgeTracker 540p 16px accel', () => new EdgeTracker(edgeOpts), accelFast, Q16(accelFast[0]), 8);
+    const pNano = await runPlanar('NanoTracker 540p 12px accel', nano, accelTiny, Q12(accelTiny[0]), 6);
+    const pStrong = await runPlanar('StrongTracker 540p 16px accel', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), accelFast, Q16(accelFast[0]), 8);
+    if (pPt.meanErr > 1.2 || pPt.wrong > 0 || pPt.msPerFrame > 5) throw new Error(`PointTracker planar SLA failed: ${JSON.stringify(pPt)}`);
+    if (pEdge.meanErr > 1.5 || pEdge.wrong > 0 || pEdge.msPerFrame > 5) throw new Error(`EdgeTracker planar SLA failed: ${JSON.stringify(pEdge)}`);
+    if (pNano.meanErr > 1.5 || pNano.wrong > 0 || pNano.msPerFrame > 8) throw new Error(`NanoTracker planar SLA failed: ${JSON.stringify(pNano)}`);
+    if (pStrong.meanErr > 1.5 || pStrong.wrong > 0 || pStrong.msPerFrame > 8) throw new Error(`StrongTracker planar SLA failed: ${JSON.stringify(pStrong)}`);
   }
   console.log('');
   void quadSize;

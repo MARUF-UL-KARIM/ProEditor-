@@ -11,6 +11,7 @@
 //     constellation, yielding rock-steady sub-pixel accuracy without cumulative frame-to-frame drift.
 
 import type { TrackMask, TrackMotionModel } from '../../types';
+import { AnchorModel } from './anchor';
 import { DepthField, circleOf, colorDistance, dotColorAt } from './appearance';
 import {
   applyX,
@@ -525,7 +526,7 @@ export function detectEdgesInCircle(
       const sqrtLam = Math.sqrt(lambdaMin);
       const isoRatio = Math.min(1.5, sqrtLam / Math.max(1, mag));
       const structureFactor = 0.72 + 0.28 * Math.max(coherence, Math.min(1, isoRatio));
-      const radial = 1.18 - 0.42 * r2Buf[idx];
+      const radial = Math.exp(-1.1 * r2Buf[idx]);
       const score = mag * (1 + 0.55 * sqrtLam) * structureFactor * radial;
       const cornerBoost = (0.8 + 0.25 * Math.min(2, sqrtLam / Math.max(1, mag))) * (0.88 + 0.12 * coherence);
 
@@ -553,7 +554,8 @@ export function detectEdgesInCircle(
   }
 
   const circlePerimeter = Math.PI * qSize;
-  const autoMinDist = Math.max(3.2, Math.min(20, (circlePerimeter / Math.max(8, opts.maxDots)) * 0.7));
+  const minFloor = Math.max(1.8, Math.min(3.2, qSize * 0.12));
+  const autoMinDist = Math.max(minFloor, Math.min(20, (circlePerimeter / Math.max(8, opts.maxDots)) * 0.7));
   const minDist = opts.minDist ?? autoMinDist;
   const d2Min = minDist * minDist;
   const cell = Math.max(1, minDist);
@@ -716,6 +718,7 @@ export class EdgeTracker {
   private strong = false;
   /** RGBA of the frame being processed (Strong tracker reads dot colours from it) */
   private rgba: Uint8ClampedArray | null = null;
+  private cap = 0;
   private n = 0;
   /** Reference frame → current frame transform */
   private M: Mat3 = identity();
@@ -735,10 +738,12 @@ export class EdgeTracker {
   private searchCamX = 0;
   private searchCamY = 0;
   private shake = new CameraShakeEstimator();
+  private anchor = new AnchorModel();
   private lastCam: ShakeEstimate = { dx: 0, dy: 0, conf: 0 };
   private tplInit: Float32Array | null = null;
   private tplRecent: Float32Array | null = null;
   private tplBlurTmp = new Float32Array(TPL_SIZE * TPL_SIZE);
+  private coarseScanBuf = new Float32Array(0);
   private lastNccScore = 1;
   private searching = 0;
   private unlike = 0;
@@ -749,14 +754,16 @@ export class EdgeTracker {
   private rand = mulberry32(0xed6e7ac);
   private c0x = 0;
   private c0y = 0;
+  private w0 = 0;
+  private h0 = 0;
   private rawCx = 0;
   private rawCy = 0;
   private lastRawTh = 0;
-  private fCx = new OneEuro(3.0, 0.58, 9.0);
-  private fCy = new OneEuro(3.0, 0.58, 9.0);
+  private fCx = new OneEuro(3.4, 0.78, 9.0);
+  private fCy = new OneEuro(3.4, 0.78, 9.0);
   private fLogS = new OneEuro(1.5, 0.10, 5.0);
   private fTh = new OneEuro(1.6, 0.12, 5.0);
-  private fQuad = Array.from({ length: 8 }, () => new OneEuro(3.0, 0.58, 9.0));
+  private fQuad = Array.from({ length: 8 }, () => new OneEuro(3.4, 0.78, 9.0));
   private fYaw = new OneEuro(1.4, 0.10, 4.0);
   private fPitch = new OneEuro(1.4, 0.10, 4.0);
   private curYaw = 0;
@@ -800,17 +807,23 @@ export class EdgeTracker {
   /** Strong tracker: how well a dot at (x, y) still matches the colour and depth it was seeded on (0.3–1). */
   private appearanceWeight(x: number, y: number, i: number): number {
     const rgba = this.rgba;
-    if (!rgba || this.dotRef.length < (i + 1) * 3) return 1;
-    const c = dotColorAt(rgba, this.frameW, this.frameH, x, y, this.sColor, 2);
-    const cd = colorDistance(c, [this.dotRef[i * 3], this.dotRef[i * 3 + 1], this.dotRef[i * 3 + 2]]);
-    const col = 1 - Math.min(1, cd / 0.55);
+    const hasCol = !!rgba && this.dotRef.length >= (i + 1) * 3;
+    const hasDep = !!this.depthField && this.dotDepth.length > i;
+    if (!hasCol && !hasDep) return 1;
+    let col = 1;
+    if (hasCol) {
+      const c = dotColorAt(rgba!, this.frameW, this.frameH, x, y, this.sColor, 2);
+      const cd = colorDistance(c, [this.dotRef[i * 3], this.dotRef[i * 3 + 1], this.dotRef[i * 3 + 2]]);
+      col = 1 - Math.min(1, cd / 0.55);
+    }
     let dep = 1;
-    if (this.depthField && this.dotDepth.length > i) {
-      const d = this.depthField.at(x, y);
+    if (hasDep) {
+      const d = this.depthField!.at(x, y);
       const r = this.dotDepth[i];
       if (d > 1e-3 || r > 1e-3) dep = 1 - Math.min(1, Math.abs(Math.log((d + 0.5) / (r + 0.5))) / 1.2);
     }
-    return 0.3 + 0.7 * (0.6 * col + 0.4 * dep);
+    if (hasCol && hasDep) return 0.3 + 0.7 * (0.6 * col + 0.4 * dep);
+    return 0.3 + 0.7 * (hasCol ? col : dep);
   }
 
   private ensureSolveBufs(n: number) {
@@ -916,12 +929,13 @@ export class EdgeTracker {
     }
     this.cropToggle = !this.cropToggle;
     const out = buf.length === need ? buf : buf.subarray(0, need);
-    const gray = f.rgba
-      ? grayFromRGBACropInto(f.rgba, f.w, ox, oy, cw, ch, out)
-      : (() => {
-          for (let y = 0; y < ch; y++) out.set(f.gray.subarray((oy + y) * f.w + ox, (oy + y) * f.w + ox + cw), y * cw);
-          return out;
-        })();
+    const gray =
+      f.gray.length >= f.w * f.h
+        ? (() => {
+            for (let y = 0; y < ch; y++) out.set(f.gray.subarray((oy + y) * f.w + ox, (oy + y) * f.w + ox + cw), y * cw);
+            return out;
+          })()
+        : grayFromRGBACropInto(f.rgba!, f.w, ox, oy, cw, ch, out);
     const levels = Math.min(4, Math.max(2, Math.floor(Math.log2(Math.min(cw, ch) / 14))));
     return { ox, oy, w: cw, h: ch, pyr: buildPyramid(gray, cw, ch, levels) };
   }
@@ -935,7 +949,24 @@ export class EdgeTracker {
     return out;
   }
 
-  private seedEdges(f: TrackerFrame, crop: CroppedPyr, mask: MaskImage | null, maxAdd: number) {
+  private ensureDotCap(need: number) {
+    if (need <= this.cap) return;
+    const nextCap = Math.max(need, this.cap ? this.cap * 2 : 64);
+    const copy = <T extends Float32Array | Uint16Array>(arr: T, stride: number, next: T): T => {
+      if (this.n > 0 && arr.length >= this.n * stride) next.set(arr.subarray(0, this.n * stride));
+      return next;
+    };
+    this.pts = copy(this.pts, 2, new Float32Array(nextCap * 2));
+    this.off = copy(this.off, 2, new Float32Array(nextCap * 2));
+    this.normals = copy(this.normals, 2, new Float32Array(nextCap * 2));
+    this.weights = copy(this.weights, 1, new Float32Array(nextCap));
+    this.age = copy(this.age, 1, new Uint16Array(nextCap));
+    this.dotRef = copy(this.dotRef, 3, new Float32Array(nextCap * 3));
+    this.dotDepth = copy(this.dotDepth, 1, new Float32Array(nextCap));
+    this.cap = nextCap;
+  }
+
+  private seedEdges(f: TrackerFrame, crop: CroppedPyr, mask: MaskImage | null, maxAdd: number, rgbaOverride?: Uint8ClampedArray | null) {
     if (maxAdd <= 0) return;
     const localQuad = this.toCropQuad(crop, this.roi);
     if (this.sSeedExisting.length < this.n * 2) this.sSeedExisting = new Float32Array(Math.max(this.n * 2, 256));
@@ -945,6 +976,7 @@ export class EdgeTracker {
       existingLocal[i * 2 + 1] = this.pts[i * 2 + 1] - crop.oy;
     }
 
+    const rgba = rgbaOverride !== undefined ? rgbaOverride : f.rgba;
     const run = (useMask: boolean, sensitivity: number) =>
       detectEdgesInCircle(crop.pyr[0].img, crop.w, crop.h, localQuad, {
         maxDots: maxAdd,
@@ -953,7 +985,7 @@ export class EdgeTracker {
         nExisting: this.n,
         accept: useMask && mask && this.o.mask !== 'none' ? (lx, ly) => this.maskOk(mask, lx + crop.ox, ly + crop.oy) : undefined,
         shrink: 0.05,
-        rgba: f.rgba,
+        rgba,
         rgbaW: f.w,
         cropOx: crop.ox,
         cropOy: crop.oy,
@@ -974,50 +1006,31 @@ export class EdgeTracker {
     if (!m) return;
 
     const inv = invert(this.M) ?? identity();
-    const pts = new Float32Array((this.n + m) * 2);
-    const off = new Float32Array((this.n + m) * 2);
-    const normals = new Float32Array((this.n + m) * 2);
-    const weights = new Float32Array(this.n + m);
-    const age = new Uint16Array(this.n + m);
-    const dotRef = new Float32Array((this.n + m) * 3);
-    const dotDepth = new Float32Array(this.n + m);
-
-    pts.set(this.pts.subarray(0, this.n * 2));
-    off.set(this.off.subarray(0, this.n * 2));
-    normals.set(this.normals.subarray(0, this.n * 2));
-    weights.set(this.weights.subarray(0, this.n));
-    age.set(this.age.subarray(0, this.n));
-    dotRef.set(this.dotRef.subarray(0, this.n * 3));
-    dotDepth.set(this.dotDepth.subarray(0, this.n));
+    this.ensureDotCap(this.n + m);
 
     for (let i = 0; i < m; i++) {
       const gx = res.dots[i * 2] + crop.ox;
       const gy = res.dots[i * 2 + 1] + crop.oy;
-      pts[(this.n + i) * 2] = gx;
-      pts[(this.n + i) * 2 + 1] = gy;
-      off[(this.n + i) * 2] = applyX(inv, gx, gy);
-      off[(this.n + i) * 2 + 1] = applyY(inv, gx, gy);
-      normals[(this.n + i) * 2] = res.normals[i * 2];
-      normals[(this.n + i) * 2 + 1] = res.normals[i * 2 + 1];
-      weights[this.n + i] = res.weights[i];
+      const k = this.n + i;
+      this.pts[k * 2] = gx;
+      this.pts[k * 2 + 1] = gy;
+      this.off[k * 2] = applyX(inv, gx, gy);
+      this.off[k * 2 + 1] = applyY(inv, gx, gy);
+      this.normals[k * 2] = res.normals[i * 2];
+      this.normals[k * 2 + 1] = res.normals[i * 2 + 1];
+      this.weights[k] = res.weights[i];
+      this.age[k] = 0;
       if (this.strong) {
-        if (f.rgba) {
-          const c = dotColorAt(f.rgba, this.frameW, this.frameH, gx, gy, this.sColor, 2);
-          dotRef[(this.n + i) * 3] = c[0];
-          dotRef[(this.n + i) * 3 + 1] = c[1];
-          dotRef[(this.n + i) * 3 + 2] = c[2];
+        if (rgba) {
+          const c = dotColorAt(rgba, this.frameW, this.frameH, gx, gy, this.sColor, 2);
+          this.dotRef[k * 3] = c[0];
+          this.dotRef[k * 3 + 1] = c[1];
+          this.dotRef[k * 3 + 2] = c[2];
         }
-        dotDepth[this.n + i] = this.depthField ? this.depthField.at(gx, gy) : 0;
+        this.dotDepth[k] = this.depthField ? this.depthField.at(gx, gy) : 0;
       }
     }
 
-    this.pts = pts;
-    this.off = off;
-    this.normals = normals;
-    this.weights = weights;
-    this.age = age;
-    this.dotRef = dotRef;
-    this.dotDepth = dotDepth;
     this.n += m;
   }
 
@@ -1039,19 +1052,27 @@ export class EdgeTracker {
   init(f: TrackerFrame, quad: ArrayLike<number>, keepTemplates = false): string | null {
     this.frameW = f.w;
     this.frameH = f.h;
-    this.rgba = f.rgba;
+    const rgba0 = f.rgba ?? f.ensureRgba?.() ?? null;
+    this.rgba = rgba0;
     const k = Math.max(f.w, f.h) / 480;
+    const qSize = quadSize(quad);
+    const lkRad = qSize < 26 ? 4 : qSize < 46 ? 5 : qSize < 76 ? 6 : 7;
     // Aperture-safe regularized LK tracks BOTH 2D corners AND 1D edge ridges cleanly across lighting shifts
-    this.lk = { radius: 7, iterations: 14, epsilon: 0.012, minEigen: 0.35, regularize: 0.45 };
+    this.lk = { radius: lkRad, iterations: qSize < 26 ? 12 : 14, epsilon: 0.012, minEigen: 0.35, regularize: 0.45 };
     this.fbMax = 1.3 * Math.max(1, k);
     this.thr = 1.65 * Math.max(1, k);
 
     for (let i = 0; i < 8; i++) this.ref[i] = this.motion[i] = this.roi[i] = quad[i];
     this.c0x = quadCx(this.ref);
     this.c0y = quadCy(this.ref);
+    const xs = [quad[0], quad[2], quad[4], quad[6]];
+    const ys = [quad[1], quad[3], quad[5], quad[7]];
+    this.w0 = Math.max(6, Math.max(...xs) - Math.min(...xs));
+    this.h0 = Math.max(6, Math.max(...ys) - Math.min(...ys));
     this.resetFilters(this.motion);
     this.M = identity();
     this.predStep = identity();
+    this.cap = 0;
     this.pts = new Float32Array(0);
     this.off = new Float32Array(0);
     this.normals = new Float32Array(0);
@@ -1078,24 +1099,32 @@ export class EdgeTracker {
 
     const cx = quadCx(this.roi);
     const cy = quadCy(this.roi);
-    const qSize = quadSize(this.roi);
     const crop = this.makeCrop(f, cx, cy, qSize);
-    if (this.strong && f.rgba) {
+    if (this.strong) {
       const c = circleOf(this.roi, f.w, f.h);
-      this.depthField = c ? DepthField.build(f.rgba, f.w, f.h, c) : null;
+      if (c) {
+        this.depthField =
+          f.gray.length >= f.w * f.h
+            ? DepthField.buildFromGray(f.gray, f.w, f.h, c)
+            : rgba0
+              ? DepthField.build(rgba0, f.w, f.h, c)
+              : null;
+      }
     }
 
-    this.seedEdges(f, crop, f.mask, this.o.maxDots);
+    this.seedEdges(f, crop, f.mask, this.o.maxDots, rgba0);
     if (this.n < 2) return 'low-detail';
 
     const t = this.extractCropPatch(crop, this.roi);
     if (!keepTemplates || !this.tplInit) {
       this.tplInit = t.std > 1.2 ? t.patch.slice() : null;
       this.tplRecent = this.tplInit ? this.tplInit.slice() : null;
+      if (qSize <= 110) this.anchor.init(f, this.c0x, this.c0y, this.w0, this.h0);
     } else {
       // Never overwrite tplRecent with a clipped border / occluded re-init patch
       const matchInit = t.std > 1.2 ? correlate(t.patch, this.tplInit) : -1;
       this.tplRecent = matchInit >= 0.48 ? t.patch.slice() : this.tplInit.slice();
+      this.anchor.keepPrev(f);
     }
     this.prevCrop = crop;
     return null;
@@ -1319,10 +1348,28 @@ export class EdgeTracker {
     if (m.abs && m.step) {
       this.M = m.abs;
       transformQuad(m.abs, this.ref, this.motion);
-      const rawCx = quadCx(this.motion);
-      const rawCy = quadCy(this.motion);
+      let rawCx = quadCx(this.motion);
+      let rawCy = quadCy(this.motion);
       const rawS = quadSize(this.motion) / quadSize(this.ref);
       const rawTh = wrapAngle(quadAngle(this.motion) - quadAngle(this.ref));
+      const qSz = Math.max(8, quadSize(this.motion));
+
+      if (!wasSearching && qSz <= 110 && this.anchor.ready && Math.abs(rawTh) < 0.25 && rawS >= 0.82 && rawS <= 1.22 && (this.lastNccScore >= 0.55 || this.frameNo <= 2)) {
+        const hit = this.anchor.locate(f, rawCx, rawCy, this.w0, this.h0, Math.max(4.5, Math.min(10, qSz * 0.42)), false);
+        if (hit && hit.zncc >= 0.82 && hit.margin >= (hit.zncc >= 0.90 ? 0.035 : 0.06) && Math.hypot(hit.dx, hit.dy) <= Math.max(2.0, qSz * 0.16)) {
+          const ax = rawCx + hit.dx;
+          const ay = rawCy + hit.dy;
+          if (this.anchor.roundTrip(f, prevRawCx, prevRawCy, ax, ay, this.w0, this.h0, 6) <= Math.max(1.1, qSz * 0.06)) {
+            for (let i = 0; i < 4; i++) {
+              this.motion[i * 2] += hit.dx;
+              this.motion[i * 2 + 1] += hit.dy;
+            }
+            this.M = mul(new Float64Array([1, 0, hit.dx, 0, 1, hit.dy, 0, 0, 1]), this.M);
+            rawCx = ax;
+            rawCy = ay;
+          }
+        }
+      }
       this.rawCx = rawCx;
       this.rawCy = rawCy;
 
@@ -1332,6 +1379,9 @@ export class EdgeTracker {
       const rs = this.o.followSize ? stepLoc.scale : 1;
       const stepCx = applyX(m.step, oldRoiCx, oldRoiCy);
       const stepCy = applyY(m.step, oldRoiCx, oldRoiCy);
+      const ffVx = this.lastCam.dx + this.relVx + 0.5 * this.relAx;
+      const ffVy = this.lastCam.dy + this.relVy + 0.5 * this.relAy;
+      const abrupt = !wasSearching && Math.hypot(rawCx - prevRawCx - ffVx, rawCy - prevRawCy - ffVy) > Math.max(4.5, qSz * 0.22);
 
       let cx = rawCx;
       let cy = rawCy;
@@ -1351,12 +1401,23 @@ export class EdgeTracker {
         }
 
         if (this.o.model === 'affine' || this.o.model === 'perspective') {
-          for (let i = 0; i < 8; i++) this.motion[i] = this.fQuad[i].filter(this.motion[i]);
+          if (abrupt) {
+            for (let i = 0; i < 8; i++) this.fQuad[i].reset(this.motion[i]);
+          } else {
+            for (let i = 0; i < 8; i++) this.motion[i] = this.fQuad[i].filter(this.motion[i], 30, i % 2 ? ffVy : ffVx);
+          }
           cx = quadCx(this.motion);
           cy = quadCy(this.motion);
         } else {
-          cx = this.fCx.filter(rawCx);
-          cy = this.fCy.filter(rawCy);
+          if (abrupt) {
+            this.fCx.reset(rawCx);
+            this.fCy.reset(rawCy);
+            cx = rawCx;
+            cy = rawCy;
+          } else {
+            cx = this.fCx.filter(rawCx, 30, ffVx);
+            cy = this.fCy.filter(rawCy, 30, ffVy);
+          }
           const s = Math.exp(this.fLogS.filter(Math.log(Math.max(0.05, rawS))));
           const unwrappedTh = this.lastRawTh + wrapAngle(rawTh - this.lastRawTh);
           this.lastRawTh = unwrappedTh;
@@ -1388,12 +1449,13 @@ export class EdgeTracker {
       const prevRelVx = this.relVx;
       const prevRelVy = this.relVy;
       const jumpRel = Math.hypot(obsRelX - prevRelVx, obsRelY - prevRelVy);
-      const rAlpha = jumpRel > Math.max(8, quadSize(this.motion) * 0.22) ? 0.8 : 0.6;
+      const rAlpha = jumpRel > Math.max(8, qSz * 0.22) ? 0.8 : 0.6;
       this.relVx = prevRelVx * (1 - rAlpha) + obsRelX * rAlpha;
       this.relVy = prevRelVy * (1 - rAlpha) + obsRelY * rAlpha;
-      const aLim = Math.max(8, quadSize(this.motion) * 0.45);
+      const aLim = Math.max(8, qSz * 0.45);
       this.relAx = Math.max(-aLim, Math.min(aLim, this.relAx * 0.45 + (obsRelX - prevRelVx) * 0.55));
       this.relAy = Math.max(-aLim, Math.min(aLim, this.relAy * 0.45 + (obsRelY - prevRelVy) * 0.55));
+      if (this.anchor.ready) this.anchor.keepPrev(f);
 
       let rawYaw = this.curYaw;
       let rawPitch = this.curPitch;
@@ -1401,7 +1463,7 @@ export class EdgeTracker {
       if (this.o.model === 'perspective') {
         [rawYaw, rawPitch] = quadTilt(this.motion, 1);
         hasTilt = true;
-      } else if (m.geo >= 0.45 && m.inliers >= 8) {
+      } else if (this.frameNo % 4 === 0 && m.geo >= 0.45 && m.inliers >= 8) {
         let qn = 0;
         for (let i = 0; i < this.n; i++) {
           if (m.status[i] === POINT_INLIER) this.sInlierSet[qn++] = i;
@@ -1450,6 +1512,8 @@ export class EdgeTracker {
         if (f.rgba) {
           const c = dotColorAt(f.rgba, this.frameW, this.frameH, x, y, this.sColor, 2);
           for (let ch = 0; ch < 3; ch++) this.dotRef[k * 3 + ch] = this.dotRef[i * 3 + ch] * 0.85 + c[ch] * 0.15;
+        } else {
+          for (let ch = 0; ch < 3; ch++) this.dotRef[k * 3 + ch] = this.dotRef[i * 3 + ch];
         }
         if (this.depthField) this.dotDepth[k] = this.dotDepth[i] * 0.85 + this.depthField.at(x, y) * 0.15;
         else this.dotDepth[k] = this.dotDepth[i];
@@ -1463,7 +1527,8 @@ export class EdgeTracker {
     this.searchCamY = 0;
 
     if (k < Math.ceil(this.o.maxDots * 0.78) && (this.frameNo % 4 === 0 || k < Math.ceil(this.o.maxDots * 0.5))) {
-      this.seedEdges(f, currCrop, mask, this.o.maxDots - k);
+      const seedRgba = f.rgba ?? (this.frameNo % 4 === 0 ? f.ensureRgba?.() ?? null : null);
+      this.seedEdges(f, currCrop, mask, this.o.maxDots - k, seedRgba);
     }
   }
 
@@ -1485,6 +1550,92 @@ export class EdgeTracker {
     return { quad: Array.from(this.motion), roi: Array.from(this.roi), conf, state, lost, points, tilt: [this.curYaw, this.curPitch] };
   }
 
+  /** Fast 1/4-res full-frame template scan (~0.3ms) when lost/searching so leaveAndReturn re-locks rapidly without slow LK. */
+  private coarseRelockSearch(f: TrackerFrame): number | null {
+    if (!this.tplInit) return null;
+    const step = Math.max(2, Math.round(Math.min(4, Math.max(this.w0, this.h0) / 8)));
+    const cw = Math.max(16, Math.floor(f.w / step));
+    const ch = Math.max(16, Math.floor(f.h / step));
+    if (this.coarseScanBuf.length < cw * ch) this.coarseScanBuf = new Float32Array(cw * ch);
+    const cBuf = this.coarseScanBuf.subarray(0, cw * ch);
+    if (f.gray.length >= f.w * f.h) {
+      const gray = f.gray;
+      for (let y = 0; y < ch; y++) {
+        const sy = Math.min(f.h - 1, y * step + (step >> 1)) * f.w;
+        const dst = y * cw;
+        for (let x = 0; x < cw; x++) {
+          cBuf[dst + x] = gray[sy + Math.min(f.w - 1, x * step + (step >> 1))];
+        }
+      }
+    } else if (f.rgba) {
+      const rgba = f.rgba;
+      for (let y = 0; y < ch; y++) {
+        const sy = Math.min(f.h - 1, y * step + (step >> 1)) * f.w;
+        const dst = y * cw;
+        for (let x = 0; x < cw; x++) {
+          const p = (sy + Math.min(f.w - 1, x * step + (step >> 1))) << 2;
+          cBuf[dst + x] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) * INV256;
+        }
+      }
+    } else {
+      return null;
+    }
+
+    const hw = (this.w0 * 0.5) / step;
+    const hh = (this.h0 * 0.5) / step;
+    const cx0 = cw * 0.5;
+    const cy0 = ch * 0.5;
+    const cQuad = [cx0 - hw, cy0 - hh, cx0 + hw, cy0 - hh, cx0 + hw, cy0 + hh, cx0 - hw, cy0 + hh];
+    const radius = Math.max(cw, ch) * 0.52;
+    const hit = searchTemplate({ w: cw, h: ch, img: cBuf, gx: null, gy: null }, cQuad, this.tplInit, TPL_SIZE, radius, 1);
+    if (hit.score < 0.44) return null;
+
+    const candX = (cx0 + hit.dx) * step;
+    const candY = (cy0 + hit.dy) * step;
+    const curCx = quadCx(this.motion);
+    const curCy = quadCy(this.motion);
+    const qSize = quadSize(this.roi);
+    const fineCrop = this.makeCrop(f, candX, candY, qSize, Math.max(12, qSize * 0.6));
+    const t = this.extractCropPatch(fineCrop, [
+      candX - this.w0 * 0.5, candY - this.h0 * 0.5,
+      candX + this.w0 * 0.5, candY - this.h0 * 0.5,
+      candX + this.w0 * 0.5, candY + this.h0 * 0.5,
+      candX - this.w0 * 0.5, candY + this.h0 * 0.5,
+    ]);
+    const fineHit = searchTemplate(fineCrop.pyr[t.lvl], t.sq, this.tplInit, TPL_SIZE, Math.max(8, quadSize(t.sq) * 0.8), 1);
+    if (fineHit.score < 0.56) return null;
+
+    const sc = 1 << t.lvl;
+    const finalX = candX + fineHit.dx * sc;
+    const finalY = candY + fineHit.dy * sc;
+    if (this.anchor.ready && this.anchor.simRef(f, finalX, finalY, this.w0, this.h0) < 0.45) return null;
+
+    const totalDx = finalX - curCx;
+    const totalDy = finalY - curCy;
+    this.shiftAll(totalDx, totalDy);
+    this.cap = 0;
+    this.n = 0;
+    this.age = new Uint16Array(0);
+    const seedRgba = f.rgba ?? f.ensureRgba?.() ?? null;
+    this.seedEdges(f, fineCrop, f.mask, this.o.maxDots, seedRgba);
+    if (this.n < 2) {
+      this.shiftAll(-totalDx, -totalDy);
+      return null;
+    }
+    this.prevCrop = fineCrop;
+    this.searching = 0;
+    this.unlike = 0;
+    this.lastNccScore = fineHit.score;
+    this.vx = 0;
+    this.vy = 0;
+    this.relVx = 0;
+    this.relVy = 0;
+    this.relAx = 0;
+    this.relAy = 0;
+    if (this.anchor.ready) this.anchor.keepPrev(f);
+    return fineHit.score;
+  }
+
   private evalPatchNcc(crop: CroppedPyr, quad: ArrayLike<number>, qSize: number, dx: number, dy: number): { ncc: number; patch: Float32Array; std: number; lvl: number; sq: Float64Array } {
     const t = this.extractCropPatch(crop, quad);
     if (!this.tplInit || t.std <= 1.0) return { ncc: 0, ...t };
@@ -1504,9 +1655,18 @@ export class EdgeTracker {
     const qSize = quadSize(this.roi);
 
     this.lastCam = this.shake.estimate(f, cx, cy, qSize, qSize);
-    if (this.strong && f.rgba) {
+    if (this.strong) {
       const c = circleOf(this.roi, f.w, f.h);
-      this.depthField = c ? DepthField.build(f.rgba, f.w, f.h, c) : null;
+      if (c) {
+        this.depthField =
+          f.gray.length >= f.w * f.h
+            ? DepthField.buildFromGray(f.gray, f.w, f.h, c)
+            : f.rgba
+              ? DepthField.build(f.rgba, f.w, f.h, c)
+              : null;
+      } else {
+        this.depthField = null;
+      }
     }
 
     if (this.searching > 0) {
@@ -1517,18 +1677,29 @@ export class EdgeTracker {
       this.searchCamY = 0;
     }
 
+    const gone = cx < -0.04 * f.w || cy < -0.04 * f.h || cx > 1.04 * f.w || cy > 1.04 * f.h;
+    if (this.searching >= 2 && !opts?.skipTemplateRescue) {
+      const foundScore = this.coarseRelockSearch(f);
+      if (foundScore !== null) {
+        return this.out(0, Math.min(1, foundScore * 0.88), false, this.initialPoints());
+      }
+      this.searching++;
+      this.lastNccScore = 0;
+      return this.out(1, 0, gone && this.searching > 90, null);
+    }
+
     const predDx = this.searching > 0 ? this.searchCamX : this.lastCam.dx + this.relVx + 0.5 * this.relAx;
     const predDy = this.searching > 0 ? this.searchCamY : this.lastCam.dy + this.relVy + 0.5 * this.relAy;
     const predSpeed = Math.hypot(predDx, predDy);
-    const gone = cx < -0.04 * f.w || cy < -0.04 * f.h || cx > 1.04 * f.w || cy > 1.04 * f.h;
 
     const dynPad = predSpeed > 6 ? Math.min(130, predSpeed * 0.9 + 14) : 0;
     const searchPad = this.searching > 0 ? Math.min(160, this.searching * 14 + dynPad) : dynPad;
     const currCrop = this.makeCrop(f, cx + predDx, cy + predDy, qSize, searchPad);
 
     let m = this.solve(currCrop, this.searching > 0 ? [predDx, predDy] : null);
-    let patchEval = m.ok && this.tplInit
-      ? this.evalPatchNcc(currCrop, m.abs ? transformQuad(m.abs, this.ref) : this.motion, qSize, predDx, predDy)
+    let evalQuad = m.ok ? (m.abs ? transformQuad(m.abs, this.ref) : this.motion) : null;
+    let patchEval = m.ok && this.tplInit && evalQuad
+      ? this.evalPatchNcc(currCrop, evalQuad, qSize, predDx, predDy)
       : null;
 
     // If LK missed OR landed on a suspiciously low-correlation edge smear, run blur-aware coarse template rescue
@@ -1547,15 +1718,15 @@ export class EdgeTracker {
         t.sq[4] + baseOffX, t.sq[5] + baseOffY,
         t.sq[6] + baseOffX, t.sq[7] + baseOffY,
       ];
-      const radius = Math.min(Math.max(currCrop.pyr[t.lvl].w, currCrop.pyr[t.lvl].h) * 0.46, size * (0.95 + 0.1 * this.searching) + 14);
+      const radius = Math.min(Math.max(currCrop.pyr[t.lvl].w, currCrop.pyr[t.lvl].h) * 0.46, size * (1.25 + 0.1 * this.searching) + 16);
       let tplBlur = blurTemplateAlongMotion(this.tplInit, TPL_SIZE, offPxX, offPxY, qSize, this.tplBlurTmp);
       let hit = searchTemplate(currCrop.pyr[t.lvl], qPred, tpl, TPL_SIZE, radius, Math.max(1.5, size / 12), tplBlur);
       if (hit.score < 0.55 && this.tplInit !== tpl) {
         const hitInit = searchTemplate(currCrop.pyr[t.lvl], qPred, this.tplInit, TPL_SIZE, radius, Math.max(1.5, size / 12), tplBlur);
         if (hitInit.score > hit.score) hit = hitInit;
       }
-      // If sudden motion blur occurred from standstill (no prior velocity), test H/V smear hypotheses
-      if (hit.score < 0.46 && Math.hypot(offPxX, offPxY) < 6) {
+      // If sudden motion blur occurred from standstill or changed direction sharply, test H/V smear hypotheses
+      if (hit.score < 0.46 && (Math.hypot(offPxX, offPxY) < 6 || (!m.ok && this.searching <= 4))) {
         const hyp = Math.max(8, qSize * 0.45);
         for (const [hx, hy] of [[hyp, 0], [0, hyp], [hyp * 0.7, hyp * 0.7], [hyp * 0.7, -hyp * 0.7]]) {
           const hBlur = blurTemplateAlongMotion(this.tplInit, TPL_SIZE, hx, hy, qSize, this.tplBlurTmp);
@@ -1581,21 +1752,24 @@ export class EdgeTracker {
           // Only accept LK refit if it didn't slide away from the clean template peak onto a background smear
           if (aEval.ncc >= Math.max(curNcc + 0.06, hit.score - 0.14) || (!m.ok && hit.score < 0.56)) {
             m = again;
+            evalQuad = aq;
             patchEval = aEval;
             tookAgain = true;
           }
         }
         if (!tookAgain && hit.score >= 0.52) {
           this.shiftAll(totalDx, totalDy);
+          this.cap = 0;
           this.n = 0;
           this.age = new Uint16Array(0);
-          this.seedEdges(f, currCrop, f.mask, this.o.maxDots);
+          this.seedEdges(f, currCrop, f.mask, this.o.maxDots, f.rgba ?? f.ensureRgba?.() ?? null);
           this.prevCrop = currCrop;
           this.searching = 0;
           this.unlike = 0;
           this.lastNccScore = hit.score;
           this.relVx = this.relVx * 0.4 + (totalDx - this.lastCam.dx) * 0.6;
           this.relVy = this.relVy * 0.4 + (totalDy - this.lastCam.dy) * 0.6;
+          if (this.anchor.ready) this.anchor.keepPrev(f);
           return this.out(0, Math.min(1, hit.score * 0.86), false, this.initialPoints());
         }
       }
@@ -1610,26 +1784,36 @@ export class EdgeTracker {
       this.relAx = 0;
       this.relAy = 0;
       this.lastNccScore = 0;
-      return this.out(1, 0, gone || this.searching > 30, m.points);
+      if (this.searching === 1 && !opts?.skipTemplateRescue) {
+        const foundScore = this.coarseRelockSearch(f);
+        if (foundScore !== null) {
+          return this.out(0, Math.min(1, foundScore * 0.88), false, this.initialPoints());
+        }
+      }
+      return this.out(1, 0, gone && this.searching > 90, m.points);
     }
 
-    // Reject solutions clipped onto frame borders or weak drifted background edge smears
-    const mQuad = m.abs ? transformQuad(m.abs, this.ref) : this.motion;
+    // Reject solutions clipped onto frame borders or sudden wild jumps onto weak background smears
+    const mQuad = evalQuad ?? (m.abs ? transformQuad(m.abs, this.ref) : this.motion);
     const mcx = quadCx(mQuad);
     const mcy = quadCy(mQuad);
+    const jumpErr = Math.hypot(mcx - (cx + predDx), mcy - (cy + predDy));
     const borderClipped =
       mcx < qSize * 0.16 || mcx > f.w - qSize * 0.16 || mcy < qSize * 0.16 || mcy > f.h - qSize * 0.16;
-    if (borderClipped && (!patchEval || patchEval.ncc < 0.46 || m.geo < 0.65)) {
+    if (
+      (borderClipped && (!patchEval || patchEval.ncc < 0.46 || m.geo < 0.65)) ||
+      (jumpErr > Math.max(12, qSize * 0.85) && (!patchEval || patchEval.ncc < 0.42))
+    ) {
       this.searching++;
       this.lastNccScore = 0;
-      return this.out(1, 0, gone, m.points);
+      return this.out(1, 0, gone && this.searching > 90, m.points);
     }
 
-    // Immediate post-solve sanity gate so drifted background edge smears are rejected in <= 2 frames (not 5!)
+    // Immediate post-solve sanity gate so drifted background edge smears are rejected rapidly
     if (patchEval && this.tplInit) {
       this.lastNccScore = patchEval.ncc;
-      if (patchEval.ncc < 0.20 || (patchEval.ncc < 0.28 && m.inliers < 8)) {
-        this.unlike = patchEval.ncc < 0.15 ? this.unlike + 2 : this.unlike + 1;
+      if (patchEval.ncc < 0.18 || (patchEval.ncc < 0.24 && m.inliers < 10) || (patchEval.ncc < 0.30 && m.inliers < 8)) {
+        this.unlike = patchEval.ncc < 0.18 ? this.unlike + 2 : this.unlike + 1;
         if (this.unlike >= 2) {
           this.unlike = 0;
           this.searching = 1;
@@ -1642,13 +1826,17 @@ export class EdgeTracker {
       }
     }
 
+    const wasSearching = this.searching > 0;
+    const preCx = quadCx(mQuad);
+    const preCy = quadCy(mQuad);
     this.accept(f, currCrop, f.mask, m);
 
     let conf = Math.min(1, 0.35 + 0.65 * Math.min(1, m.geo * 1.15) * Math.min(1, m.inliers / 8));
     if (this.tplInit) {
       const mx = quadCx(this.motion) - cx;
       const my = quadCy(this.motion) - cy;
-      const t = this.evalPatchNcc(currCrop, this.motion, qSize, mx, my);
+      const needReEval = !patchEval || wasSearching || Math.hypot(quadCx(this.motion) - preCx, quadCy(this.motion) - preCy) > 1.0;
+      const t = needReEval ? this.evalPatchNcc(currCrop, this.motion, qSize, mx, my) : patchEval!;
       if (t.std > 1.2) {
         this.lastNccScore = t.ncc;
         conf = 0.68 * conf + 0.32 * Math.max(0, t.ncc);
@@ -1666,6 +1854,6 @@ export class EdgeTracker {
       }
     }
 
-    return this.out(0, conf, gone, m.points);
+    return this.out(0, conf, gone && !this.strong, m.points);
   }
 }

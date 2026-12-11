@@ -248,6 +248,7 @@ export class NanoTracker {
   private patchXi = new Int32Array(PATCH_N);
   private patchFx = new Float32Array(PATCH_N);
   private refineGrid = new Float64Array(9);
+  private lastOnnxFrame = 0;
 
   // 2-frame verification candidate for far/ambiguous re-acquisition
   private reacqCand: { x: number; y: number; w: number; h: number; score: number; viewIdx: number; age: number } | null = null;
@@ -270,9 +271,13 @@ export class NanoTracker {
     return 0;
   }
 
+  private requireRgba(f: TrackerFrame): Uint8ClampedArray | null {
+    return f.rgba ?? f.ensureRgba?.() ?? null;
+  }
+
   /** Fast square crop centred on (cx, cy), resampled into `data` (CHW float BGR, NanoTrack v2 convention). */
   private crop(f: TrackerFrame, cx: number, cy: number, size: number, out: number, mask: MaskImage | null, data: Float32Array): Float32Array {
-    const rgba = f.rgba!;
+    const rgba = this.requireRgba(f)!;
     const { w, h } = f;
     const plane = out * out;
     const plane2 = 2 * plane;
@@ -445,7 +450,9 @@ export class NanoTracker {
     return data;
   }
 
-  private mean(f: TrackerFrame) {    const rgba = f.rgba!;
+  private mean(f: TrackerFrame) {
+    const rgba = f.rgba ?? f.ensureRgba?.();
+    if (!rgba) return;
     let b = 0, g = 0, r = 0, n = 0;
     const step = 4 * 67;
     for (let i = 0; i < rgba.length; i += step) {
@@ -459,12 +466,30 @@ export class NanoTracker {
 
   /** Mean gradient strength inside the target box (sampled coarsely). Low values mean blur. */
   private sharpnessAt(f: TrackerFrame, cx: number, cy: number): number {
-    const rgba = f.rgba!;
     const { w, h } = f;
+    const hasGray = f.gray.length >= w * h;
+    const rgba = hasGray ? null : (f.rgba ?? f.ensureRgba?.() ?? null);
+    if (!hasGray && !rgba) return 0;
     const span = Math.max(6, Math.min(this.rawTw, this.rawTh) * 0.5);
     const G = 7;
     let sum = 0;
     let n = 0;
+    if (hasGray) {
+      const gray = f.gray;
+      for (let gy = 0; gy < G; gy++) {
+        const y = Math.round(cy + (((gy + 0.5) / G) * 2 - 1) * span);
+        if (y < 1 || y >= h - 1) continue;
+        const row = y * w;
+        for (let gx = 0; gx < G; gx++) {
+          const x = Math.round(cx + (((gx + 0.5) / G) * 2 - 1) * span);
+          if (x < 1 || x >= w - 1) continue;
+          const p = row + x;
+          sum += Math.abs(gray[p + 1] - gray[p - 1]) + Math.abs(gray[p + w] - gray[p - w]);
+          n++;
+        }
+      }
+      return n ? sum / n / 2 : 0;
+    }
     for (let gy = 0; gy < G; gy++) {
       const y = Math.round(cy + (((gy + 0.5) / G) * 2 - 1) * span);
       if (y < 1 || y >= h - 1) continue;
@@ -472,10 +497,10 @@ export class NanoTracker {
         const x = Math.round(cx + (((gx + 0.5) / G) * 2 - 1) * span);
         if (x < 1 || x >= w - 1) continue;
         const p = (y * w + x) << 2;
-        const r0 = 77 * rgba[p - 4] + 150 * rgba[p - 3] + 29 * rgba[p - 2];
-        const r1 = 77 * rgba[p + 4] + 150 * rgba[p + 5] + 29 * rgba[p + 6];
-        const u0 = 77 * rgba[p - 4 * w] + 150 * rgba[p - 4 * w + 1] + 29 * rgba[p - 4 * w + 2];
-        const u1 = 77 * rgba[p + 4 * w] + 150 * rgba[p + 4 * w + 1] + 29 * rgba[p + 4 * w + 2];
+        const r0 = 77 * rgba![p - 4] + 150 * rgba![p - 3] + 29 * rgba![p - 2];
+        const r1 = 77 * rgba![p + 4] + 150 * rgba![p + 5] + 29 * rgba![p + 6];
+        const u0 = 77 * rgba![p - 4 * w] + 150 * rgba![p - 4 * w + 1] + 29 * rgba![p - 4 * w + 2];
+        const u1 = 77 * rgba![p + 4 * w] + 150 * rgba![p + 4 * w + 1] + 29 * rgba![p + 4 * w + 2];
         sum += Math.abs(r1 - r0) + Math.abs(u1 - u0);
         n++;
       }
@@ -498,7 +523,7 @@ export class NanoTracker {
 
   /** Score the gallery at a candidate position without touching any tracker state (confirms a re-detection). */
   async verifyAt(f: TrackerFrame, x: number, y: number, size: number): Promise<{ score: number; x: number; y: number; w: number; h: number }> {
-    if (!f.rgba || !this.gallery.length) return { score: 0, x, y, w: size, h: size };
+    if (!this.gallery.length || !this.requireRgba(f)) return { score: 0, x, y, w: size, h: size };
     const sum = this.rawTw + this.rawTh;
     const sz = Math.max(12, Math.sqrt((this.rawTw + CONTEXT * sum) * (this.rawTh + CONTEXT * sum)));
     const scaleZ = EXEMPLAR / sz;
@@ -525,6 +550,8 @@ export class NanoTracker {
     this.ay = 0;
     this.searching = 0;
     this.reacqCand = null;
+    this.lastRelockFrame = this.frameNo;
+    this.lastOnnxFrame = -99;
     this.fx.reset(x);
     this.fy.reset(y);
     this.fw.reset(this.rawTw);
@@ -532,9 +559,10 @@ export class NanoTracker {
     this.kalman.reset(x, y);
     this.anchor.dropRecent();
     this.anchorMiss = 0;
-    if (f.rgba) {
+    if (f.gray.length >= f.w * f.h || f.rgba) {
       this.samplePatch(f, x, y, this.rawTw, this.rawTh, this.patchPrev);
       this.hasPatchPrev = true;
+      this.trackLumaSource(f);
       this.pixels.prime(f, x, y, this.rawTw, this.rawTh);
       this.anchor.keepPrev(f);
     }
@@ -564,8 +592,8 @@ export class NanoTracker {
     this.fh.reset(this.rawTh);
     this.kalman.reset(x, y);
     this.kalman.observeVelocity(vx, vy, 1);
-    if (f.rgba) {
-      if (this.frameNo % 8 === 1) this.mean(f);
+    if (f.gray.length >= f.w * f.h || f.rgba) {
+      if (f.rgba && this.frameNo % 8 === 1) this.mean(f);
       this.samplePatch(f, x, y, this.rawTw, this.rawTh, this.patchPrev);
       this.hasPatchPrev = true;
       this.trackLumaSource(f);
@@ -591,8 +619,10 @@ export class NanoTracker {
 
   /** Sample compact 25×25 grayscale patch over the inner ~68% of the object box for zero-drift sub-pixel locking. */
   private samplePatch(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number, out: Float32Array) {
-    const rgba = f.rgba!;
     const { w, h } = f;
+    const hasGray = f.gray.length >= w * h;
+    const rgba = hasGray ? null : (f.rgba ?? f.ensureRgba?.() ?? null);
+    if (!hasGray && !rgba) return;
     const spanX = Math.max(10, bw * 0.68);
     const spanY = Math.max(10, bh * 0.68);
     const stepX = spanX / (PATCH_N - 1);
@@ -611,6 +641,27 @@ export class NanoTracker {
       xiArr[px] = xi;
       fxArr[px] = sx - xi;
     }
+    if (hasGray) {
+      const gray = f.gray;
+      let idx = 0;
+      for (let py = 0; py < PATCH_N; py++) {
+        let sy = y0 + py * stepY;
+        if (sy < 0) sy = 0;
+        else if (sy > maxY) sy = maxY;
+        const yi = sy | 0;
+        const fy = sy - yi;
+        const omfy = 1 - fy;
+        const row0 = yi * w;
+        const row1 = row0 + w;
+        for (let px = 0; px < PATCH_N; px++) {
+          const xi = xiArr[px];
+          const fx = fxArr[px];
+          const omfx = 1 - fx;
+          out[idx++] = ((gray[row0 + xi] * omfx + gray[row0 + xi + 1] * fx) * omfy + (gray[row1 + xi] * omfx + gray[row1 + xi + 1] * fx) * fy) * 0.00390625;
+        }
+      }
+      return;
+    }
     const rowStride = w << 2;
     let idx = 0;
     for (let py = 0; py < PATCH_N; py++) {
@@ -628,10 +679,10 @@ export class NanoTracker {
         const p01 = p00 + 4;
         const p10 = p00 + rowStride;
         const p11 = p10 + 4;
-        const g00 = 77 * rgba[p00] + 150 * rgba[p00 + 1] + 29 * rgba[p00 + 2];
-        const g01 = 77 * rgba[p01] + 150 * rgba[p01 + 1] + 29 * rgba[p01 + 2];
-        const g10 = 77 * rgba[p10] + 150 * rgba[p10 + 1] + 29 * rgba[p10 + 2];
-        const g11 = 77 * rgba[p11] + 150 * rgba[p11 + 1] + 29 * rgba[p11 + 2];
+        const g00 = 77 * rgba![p00] + 150 * rgba![p00 + 1] + 29 * rgba![p00 + 2];
+        const g01 = 77 * rgba![p01] + 150 * rgba![p01 + 1] + 29 * rgba![p01 + 2];
+        const g10 = 77 * rgba![p10] + 150 * rgba![p10 + 1] + 29 * rgba![p10 + 2];
+        const g11 = 77 * rgba![p11] + 150 * rgba![p11 + 1] + 29 * rgba![p11 + 2];
         out[idx++] = ((g00 * omfx + g01 * fx) * omfy + (g10 * omfx + g11 * fx) * fy) * 0.00390625;
       }
     }
@@ -663,7 +714,8 @@ export class NanoTracker {
   private extractHist(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number, out: Float32Array, mask: MaskImage | null = null, coarse?: Float32Array) {
     out.fill(0);
     if (coarse) coarse.fill(0);
-    const rgba = f.rgba!;
+    const rgba = this.requireRgba(f);
+    if (!rgba) return;
     const { w, h } = f;
     const hw = Math.max(4, bw * 0.42);
     const hh = Math.max(4, bh * 0.42);
@@ -705,16 +757,40 @@ export class NanoTracker {
     }
   }
 
+  private lumaPrevGray: Float32Array | null = null;
+  private lumaCurrGray: Float32Array | null = null;
+
   private trackLumaSource(f: TrackerFrame) {
+    const hasGray = f.gray.length >= f.w * f.h;
+    if (hasGray) {
+      if (this.lumaRgbaW !== f.w || this.lumaRgbaH !== f.h) {
+        this.lumaPrevGray = f.gray;
+        this.lumaCurrGray = f.gray;
+        this.lumaPrevRgba = null;
+        this.lumaCurrRgba = null;
+        this.lumaRgbaW = f.w;
+        this.lumaRgbaH = f.h;
+      } else {
+        this.lumaPrevGray = this.lumaCurrGray ?? f.gray;
+        this.lumaCurrGray = f.gray;
+        this.lumaPrevRgba = null;
+        this.lumaCurrRgba = null;
+      }
+      return;
+    }
     if (!f.rgba) return;
     if (this.lumaRgbaW !== f.w || this.lumaRgbaH !== f.h) {
       this.lumaPrevRgba = f.rgba;
       this.lumaCurrRgba = f.rgba;
+      this.lumaPrevGray = null;
+      this.lumaCurrGray = null;
       this.lumaRgbaW = f.w;
       this.lumaRgbaH = f.h;
     } else {
       this.lumaPrevRgba = this.lumaCurrRgba ?? f.rgba;
       this.lumaCurrRgba = f.rgba;
+      this.lumaPrevGray = null;
+      this.lumaCurrGray = null;
     }
   }
 
@@ -726,6 +802,17 @@ export class NanoTracker {
         const sx = Math.min(fw - 1, Math.floor(((x + 0.5) * fw) / lw));
         const p = (row + sx) << 2;
         out[y * lw + x] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) * 0.00390625;
+      }
+    }
+  }
+
+  private fillLumaGridGray(gray: Float32Array, fw: number, fh: number, out: Float32Array, lw: number, lh: number) {
+    for (let y = 0; y < lh; y++) {
+      const sy = Math.min(fh - 1, Math.floor(((y + 0.5) * fh) / lh));
+      const row = sy * fw;
+      for (let x = 0; x < lw; x++) {
+        const sx = Math.min(fw - 1, Math.floor(((x + 0.5) * fw) / lw));
+        out[y * lw + x] = gray[row + sx] * 0.00390625;
       }
     }
   }
@@ -743,18 +830,26 @@ export class NanoTracker {
     }
     this.lumaW = lw;
     this.lumaH = lh;
+    const hasGray = f.gray.length >= f.w * f.h;
     if (this.lumaGridFrame === this.frameNo - 1) {
       this.lumaGridPrev.set(this.lumaGridCurr);
+    } else if (hasGray) {
+      const prevG = this.lumaPrevGray ?? f.gray;
+      this.fillLumaGridGray(prevG, f.w, f.h, this.lumaGridPrev, lw, lh);
     } else {
-      const prevSrc = this.lumaPrevRgba ?? f.rgba!;
+      const prevSrc = this.lumaPrevRgba ?? this.requireRgba(f)!;
       this.fillLumaGrid(prevSrc, f.w, f.h, this.lumaGridPrev, lw, lh);
     }
-    this.fillLumaGrid(f.rgba!, f.w, f.h, this.lumaGridCurr, lw, lh);
+    if (hasGray) {
+      this.fillLumaGridGray(f.gray, f.w, f.h, this.lumaGridCurr, lw, lh);
+    } else {
+      this.fillLumaGrid(this.requireRgba(f)!, f.w, f.h, this.lumaGridCurr, lw, lh);
+    }
     this.lumaGridFrame = this.frameNo;
   }
 
   async init(f: TrackerFrame, quad: ArrayLike<number>): Promise<string | null> {
-    if (!f.rgba) return 'no-colour';
+    if (!this.requireRgba(f)) return 'no-colour';
     const xs = [quad[0], quad[2], quad[4], quad[6]], ys = [quad[1], quad[3], quad[5], quad[7]];
     const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
     this.tw = this.rawTw = this.w0 = Math.max(6, x1 - x0);
@@ -775,6 +870,7 @@ export class NanoTracker {
     this.lostVy = 0;
     this.searching = 0;
     this.frameNo = 0;
+    this.lastOnnxFrame = 0;
     this.tileCursor = 0;
     this.activeViewIdx = 0;
     this.reacqCand = null;
@@ -783,6 +879,7 @@ export class NanoTracker {
     this.blur = 0;
     this.lastEscalate = -99;
     this.lastRelock = null;
+    this.lastRelockFrame = -99;
     this.relockFails = 0;
     this.ledger = new MistakeLedger();
     this.mean(f);
@@ -1027,14 +1124,14 @@ export class NanoTracker {
 
   /** Structure agreement with the target as it looked on the first frame (0–1). Background never matches it. */
   private anchorSimAt(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number): number {
-    if (!f.rgba) return 0;
+    if (f.gray.length < f.w * f.h && !this.requireRgba(f)) return 0;
     this.samplePatch(f, cx, cy, Math.max(8, bw), Math.max(8, bh), this.patchTemp);
     return this.patchStats(this.patchAnchor, this.patchTemp).zncc;
   }
 
   /** Directional motion-blur-aware structure agreement against the frame-0 anchor patch (0–1). */
   blurAnchorSimAt(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number, bx: number, by: number): number {
-    if (!f.rgba) return 0;
+    if (f.gray.length < f.w * f.h && !this.requireRgba(f)) return 0;
     const mw = Math.max(8, bw);
     const mh = Math.max(8, bh);
     this.samplePatch(f, cx, cy, mw, mh, this.patchTemp);
@@ -1094,6 +1191,7 @@ export class NanoTracker {
         const sScale = bMag > maxSmear ? maxSmear / bMag : 1;
         const bAnc = this.blurAnchorSimAt(f, hit.x, hit.y, hit.w, hit.h, bdx * sScale, bdy * sScale);
         if (bAnc >= (bigJump ? 0.26 : 0.20)) return true;
+        if (hit.score >= 0.90 && hit.psr >= 0.45 && cSim >= 0.68 && bAnc >= 0.08) return true;
       }
     }
     return false;
@@ -1344,7 +1442,12 @@ export class NanoTracker {
     if (hit.score >= 0.82 + need && hit.psr >= 0.22 && bestHistSim >= 0.24) return true;
 
     // blurred target: coarse colours and directional blurred anchor still agree cleanly
-    if (effBlur > 0.22 && hit.score >= 0.56 + need && hit.psr >= 0.16 && bestHistSim >= 0.18 && this.histSimCoarseAt(f, hit.x, hit.y, rw, rh) >= 0.58 && ancSim >= 0.26) return true;
+    if (effBlur > 0.22 && hit.score >= 0.56 + need && hit.psr >= 0.16 && bestHistSim >= 0.18) {
+      const cSim = this.histSimCoarseAt(f, hit.x, hit.y, rw, rh);
+      if (cSim >= 0.58 && (ancSim >= 0.26 || (hit.score >= 0.88 && hit.psr >= 0.45 && cSim >= 0.68 && ancSim >= 0.10))) {
+        return true;
+      }
+    }
 
     // 2-frame consistency gate for moderate far matches
     if (hit.score >= 0.55 + need && bestHistSim >= 0.32) {
@@ -1375,358 +1478,24 @@ export class NanoTracker {
     return { quad, roi: quad, conf, state, lost, points: null };
   }
 
-  async step(f: TrackerFrame): Promise<StepOut> {
-    if (!f.rgba || !this.gallery.length) return this.result(1, 0, true);
-    this.frameNo++;
-    if (this.frameNo === 1 || this.frameNo % 6 === 0) this.mean(f);
-    this.trackLumaSource(f);
-    this.pixels.update(f, Math.max(this.rawTw, this.rawTh));
-    let preBlur = this.blurAt(f);
-    if (this.pixels.lOk) {
-      const lx = Math.max(0, Math.min(f.w, this.rawPx + this.pixels.ldx));
-      const ly = Math.max(0, Math.min(f.h, this.rawPy + this.pixels.ldy));
-      preBlur = Math.min(preBlur, this.blurAtPos(f, lx, ly));
-      if (preBlur >= 0.28 && Math.max(this.rawTw, this.rawTh) < 28) {
-        for (const [ox, oy] of [[4, 0], [-4, 0], [0, 4], [0, -4]]) {
-          const b = this.blurAtPos(f, Math.max(0, Math.min(f.w, lx + ox)), Math.max(0, Math.min(f.h, ly + oy)));
-          if (b < preBlur) preBlur = b;
-        }
-      }
-    } else if (this.pixels.gOk) {
-      const bGlo = this.blurAtPos(f, Math.max(0, Math.min(f.w, this.rawPx + this.pixels.gdx)), Math.max(0, Math.min(f.h, this.rawPy + this.pixels.gdy)));
-      if (bGlo < preBlur) preBlur = bGlo;
-    }
-    this.blur = preBlur;
-
-    const sum = this.rawTw + this.rawTh;
-    const sz = Math.max(12, Math.sqrt((this.rawTw + CONTEXT * sum) * (this.rawTh + CONTEXT * sum)));
-    const scaleZ = EXEMPLAR / sz;
-    const sx = sz * (INSTANCE / EXEMPLAR);
-
-    let r: DecodedHit | null = null;
-    let matchedView = 0;
-
-    if (this.searching === 0) {
-      // ── NORMAL TRACKING: Genuine NanoTrack every frame ──
-      const size0 = Math.max(this.rawTw, this.rawTh);
-      // Where the target should be: the motion filter predicts it and says how sure it is, and the pixel-motion
-      // sensor (phase correlation on the target's own neighbourhood) measures the move directly — which arrives a
-      // frame earlier than the filter on a whip pan, a hand-held jump or a motion-blurred smear.
-      const kp = this.kalman.predict(size0);
-      const kalLeadX = kp.x - this.rawPx;
-      const kalLeadY = kp.y - this.rawPy;
-      const emaLeadX = this.vx + this.ax * 0.5;
-      const emaLeadY = this.vy + this.ay * 0.5;
-      let leadX = this.pixels.gOk && this.pixels.shake
-        ? this.pixels.gdx + this.relVx + 0.5 * this.relAx
-        : !this.pixels.shake && kp.sigma < size0 * 0.75
-          ? kalLeadX * 0.5 + emaLeadX * 0.5
-          : emaLeadX;
-      let leadY = this.pixels.gOk && this.pixels.shake
-        ? this.pixels.gdy + this.relVy + 0.5 * this.relAy
-        : !this.pixels.shake && kp.sigma < size0 * 0.75
-          ? kalLeadY * 0.5 + emaLeadY * 0.5
-          : emaLeadY;
-      const ancLeadW = this.w0;
-      const ancLeadH = this.h0;
-      let pixSafe = false;
-      if (this.tune.pixelLead && this.pixels.lOk && this.blur < 0.58) {
-        const disagree = Math.hypot(this.pixels.ldx - leadX, this.pixels.ldy - leadY);
-        if (this.pixels.shake || disagree <= Math.max(3, size0 * 0.12) || !this.anchor.ready) {
-          pixSafe = true;
-        } else {
-          // On steady/panning shots, verify local phase correlation didn't lock onto panning background instead of fast target
-          const vxP = Math.max(0, Math.min(f.w, this.rawPx + leadX));
-          const vyP = Math.max(0, Math.min(f.h, this.rawPy + leadY));
-          const pxP = Math.max(0, Math.min(f.w, this.rawPx + this.pixels.ldx));
-          const pyP = Math.max(0, Math.min(f.h, this.rawPy + this.pixels.ldy));
-          const sVel = this.anchor.simRef(f, vxP, vyP, ancLeadW, ancLeadH);
-          const sPix = this.anchor.simRef(f, pxP, pyP, ancLeadW, ancLeadH);
-          if (sPix >= sVel - 0.10) {
-            pixSafe = true;
-          } else if (sVel < 0.55) {
-            const evVel = sVel + 0.55 * this.anchor.simColor(f, vxP, vyP, ancLeadW, ancLeadH);
-            const evPix = sPix + 0.55 * this.anchor.simColor(f, pxP, pyP, ancLeadW, ancLeadH);
-            if (evPix >= evVel - 0.12) pixSafe = true;
-          }
-        }
-        if (pixSafe) {
-          if (disagree > Math.max(3, size0 * 0.12)) {
-            leadX = this.pixels.ldx;
-            leadY = this.pixels.ldy;
-          }
-          this.kalman.observeVelocity(this.pixels.ldx, this.pixels.ldy, 0.5);
-        }
-      }
-      const speed = Math.hypot(this.vx, this.vy);
-      const predDisp = Math.hypot(leadX, leadY);
-      const predX = Math.max(0, Math.min(f.w, this.rawPx + leadX));
-      const predY = Math.max(0, Math.min(f.h, this.rawPy + leadY));
-      const dynWin = predDisp > size0 * 0.2 ? 0.08 : 0.16;
-
-      // How far the 255 window can still see the target — and whether this frame is too uncertain for it.
-      // When pixel-motion sensor OR anchor appearance check confirms (predX, predY) is already on target, avoid 383 overhead.
-      const reach = Math.max(4, (sx - size0) * 0.5);
-      const sharpLead = pixSafe;
-      const effSigma = sharpLead ? kp.sigma * 0.58 : kp.sigma;
-      const effDisp = sharpLead ? Math.hypot(leadX - this.pixels.ldx, leadY - this.pixels.ldy) : predDisp;
-      const predRefMin = this.pixels.shake ? 0.52 + 0.20 * this.anchor.ambiguity : 0.42;
-      const predAnchored =
-        this.anchor.ready &&
-        this.blur < 0.30 &&
-        predDisp > reach * 0.85 &&
-        (this.anchor.simRef(f, predX, predY, ancLeadW, ancLeadH) >= predRefMin ||
-          (!this.pixels.shake && this.anchor.simColor(f, predX, predY, ancLeadW, ancLeadH) >= 0.82));
-      const tooUncertain =
-        this.tune.preEscalate && !predAnchored && (speed > reach * 1.25 || effDisp > reach * 0.95 || effSigma > reach * 1.15);
-
-      let plausible1 = false;
-      let didDyn383 = false;
-      if (tooUncertain) {
-        // Go straight to the wide window instead of wasting a narrow pass on a frame that cannot see the target:
-        // one 383 pass costs less than a 255 pass followed by a 383 pass, so fast and shaky targets get both
-        // cheaper and reliable.
-        didDyn383 = true;
-        this.lastEscalate = this.frameNo;
-        const resDyn = await this.evaluateDynamicGrid(f, predX, predY, sz, scaleZ, leadX, leadY);
-        if (this.isPlausibleLock(f, resDyn.hit, resDyn.viewIdx)) {
-          r = resDyn.hit;
-          matchedView = resDyn.viewIdx;
-          plausible1 = true;
-        }
-      }
-
-      if (!plausible1) {
-        const fbX = didDyn383 ? this.rawPx : predX;
-        const fbY = didDyn383 ? this.rawPy : predY;
-        const xf = await this.embed(this.crop(f, fbX, fbY, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
-        const res1 = await this.evalViewsOnFeature(xf, fbX, fbY, scaleZ, didDyn383 ? 0.0 : dynWin, true);
-        r = res1.hit;
-        matchedView = res1.viewIdx;
-        plausible1 = this.isPlausibleLock(f, r, matchedView);
-
-        // Immediate SAME-FRAME fast-motion / reversal escalation (383×383 dynamic 24×24 feature map = 2.25× area!).
-        const canEscalate = !didDyn383 && (this.frameNo - this.lastEscalate >= 2 || speed > size0 * 0.45);
-        if ((!plausible1 || r.score < 0.42) && canEscalate) {
-          this.lastEscalate = this.frameNo;
-          const lead = speed > size0 * 0.25 ? 1 : 0.35;
-          const searchCx = Math.max(0, Math.min(f.w, this.rawPx + (this.pixels.gOk && this.pixels.shake ? leadX : this.vx * lead)));
-          const searchCy = Math.max(0, Math.min(f.h, this.rawPy + (this.pixels.gOk && this.pixels.shake ? leadY : this.vy * lead)));
-          const resDyn = await this.evaluateDynamicGrid(f, searchCx, searchCy, sz, scaleZ, leadX, leadY);
-          if (this.isPlausibleLock(f, resDyn.hit, resDyn.viewIdx)) {
-            const h1 = plausible1 ? this.histSimAt(f, r.x, r.y, r.w, r.h, matchedView) : 0;
-            const q1 = plausible1 ? r.score * (0.62 + 0.38 * h1) : -1;
-            if (resDyn.quality > q1) {
-              r = resDyn.hit;
-              matchedView = resDyn.viewIdx;
-              plausible1 = true;
-            }
-          }
-        }
-      }
-
-      // If still implausible or missed due to >1.5x crop whip jump, also probe global appearance proposal on SAME frame!
-      if (r && !plausible1) {
-        const prop = this.findGlobalAppearanceProposal(f);
-        if (prop) {
-          const xfProp = await this.embed(this.crop(f, prop.x, prop.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
-          const resProp = await this.evalViewsOnFeature(xfProp, prop.x, prop.y, scaleZ, 0.0, true);
-          const hProp = this.histSimAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h, resProp.viewIdx);
-          const cProp = this.histSimCoarseAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h);
-          const maxSm = Math.max(10, Math.max(resProp.hit.w, resProp.hit.h) * 0.85);
-          const vMag = Math.hypot(this.vx, this.vy);
-          const vs = vMag > maxSm ? maxSm / vMag : 1;
-          if (
-            this.isPlausibleLock(f, resProp.hit, resProp.viewIdx) &&
-            resProp.hit.score >= 0.56 &&
-            resProp.hit.psr >= 0.12 &&
-            (hProp >= 0.40 || cProp >= 0.65) &&
-            this.blurAnchorSimAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h, this.vx * vs, this.vy * vs) >= 0.28
-          ) {
-            r = resProp.hit;
-            matchedView = resProp.viewIdx;
-            plausible1 = true;
-          }
-        }
-      }
-
-      // Final plausibility check before accepting normal track
-      if (!r || !plausible1) {
-        if (this.lastRelock && this.frameNo - this.lastRelock.frame <= 10) {
-          // A lock that is lost again within a few frames is the same mistake repeating: remember the spot.
-          this.relockFails = Math.min(6, this.relockFails + 1);
-          this.ledger.note(this.lastRelock.x, this.lastRelock.y, size0 * 0.6, this.frameNo, 150);
-        }
-        this.lastRelock = null;
-        this.searching = 1;
-        this.lastGoodX = this.rawPx;
-        this.lastGoodY = this.rawPy;
-        this.lostVx = this.vx;
-        this.lostVy = this.vy;
-        this.vx *= 0.4;
-        this.vy *= 0.4;
-        this.relVx *= 0.5;
-        this.relVy *= 0.5;
-        this.score = 0;
-        return this.result(1, 0, false);
-      }
-    } else {
-      // ── UNIVERSAL OCCLUSION / EXIT / ANGLE-RECOVERY SEARCH (NEVER ABORTS MID-CLIP) ──
-      this.searching++;
-
-      // 0) Verify 2-frame re-acquisition candidate immediately if active
-      if (this.reacqCand && this.frameNo - this.reacqCand.age === 1) {
-        const xfCand = await this.embed(this.crop(f, this.reacqCand.x, this.reacqCand.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
-        const resCand = await this.evalViewsOnFeature(xfCand, this.reacqCand.x, this.reacqCand.y, scaleZ, 0.0, true);
-        if (this.acceptReacquire(f, resCand.hit, resCand.viewIdx)) {
-          r = resCand.hit;
-          matchedView = resCand.viewIdx;
-        } else {
-          this.reacqCand = null;
-        }
-      }
-
-      // 1) Local wide dynamic check around lastGood / predicted trajectory OR systematic full-frame dynamic tile sweep
-      if (!r) {
-        const tileSpan = sz * (DYN_383 / EXEMPLAR) * 0.72;
-        const cols = Math.max(1, Math.ceil(f.w / Math.max(40, tileSpan)));
-        const rows = Math.max(1, Math.ceil(f.h / Math.max(40, tileSpan)));
-        const totalTiles = cols * rows;
-
-        // while looking for the target, follow the picture itself: a hand-held camera moves the whole scene
-        const gmx = this.tune.pixelLead && this.pixels.gOk ? this.pixels.gdx : 0;
-        const gmy = this.tune.pixelLead && this.pixels.gOk ? this.pixels.gdy : 0;
-        let scanX = this.lastGoodX + gmx;
-        let scanY = this.lastGoodY + gmy;
-        const checkLastGood = this.searching % 3 === 1;
-        const checkPredVel = !checkLastGood && this.searching <= 5 && this.searching % 3 === 2 && Math.hypot(this.lostVx, this.lostVy) > 2;
-        if (checkPredVel) {
-          scanX = Math.max(0, Math.min(f.w, this.lastGoodX + this.lostVx * this.searching + gmx));
-          scanY = Math.max(0, Math.min(f.h, this.lastGoodY + this.lostVy * this.searching + gmy));
-        } else if (!checkLastGood) {
-          const tIdx = this.tileCursor % totalTiles;
-          this.tileCursor++;
-          const tr = Math.floor(tIdx / cols);
-          const tc = tIdx % cols;
-          scanX = ((tc + 0.5) / cols) * f.w;
-          scanY = ((tr + 0.5) / rows) * f.h;
-        }
-
-        const resScan = await this.evaluateDynamicGrid(f, scanX, scanY, sz, scaleZ, 0, 0);
-        if (this.acceptReacquire(f, resScan.hit, resScan.viewIdx)) {
-          r = resScan.hit;
-          matchedView = resScan.viewIdx;
-        } else {
-          // 2) Full-frame appearance proposal (global color+luma+motion match across entire frame!)
-          const prop = (this.searching <= 4 || this.searching % 2 === 0) ? this.findGlobalAppearanceProposal(f) : null;
-          if (prop && Math.hypot(prop.x - scanX, prop.y - scanY) > sx * 0.25) {
-            const xfProp = await this.embed(this.crop(f, prop.x, prop.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
-            const resProp = await this.evalViewsOnFeature(xfProp, prop.x, prop.y, scaleZ, 0.0, true);
-            if (this.acceptReacquire(f, resProp.hit, resProp.viewIdx)) {
-              r = resProp.hit;
-              matchedView = resProp.viewIdx;
-            }
-          }
-        }
-      }
-
-      if (!r) {
-        this.vx *= 0.5;
-        this.vy *= 0.5;
-        this.score = 0;
-        // Never permanently hard-kill tracking mid-video; session.ts cleanly trims trailing unseen frames at clip end
-        return this.result(1, 0, false);
-      }
-    }
-    if (!r) return this.result(1, 0, false);
-
-    const wasSearching = this.searching > 0;
-    this.searching = 0;
-    this.reacqCand = null;
-    this.score = r.score;
-    this.activeViewIdx = matchedView;
-    this.gallery[matchedView].lastUsed = this.frameNo;
-    if (wasSearching) {
-      this.lastRelock = { x: r.x, y: r.y, frame: this.frameNo };
-      this.lastRelockFrame = this.frameNo;
-    }
-
-    // Apply calibrated initial zero-shift bias cancellation only on slot 0 near initial scale
-    const scaleToInit = Math.hypot(r.w, r.h) / Math.max(1, Math.hypot(this.w0, this.h0));
-    let biasAtten = matchedView === 0
-      ? Math.min(1, r.score / Math.max(0.5, this.baseScore)) * Math.max(0, 1 - Math.abs(scaleToInit - 1) * 1.8)
-      : 0;
-    if (wasSearching) biasAtten = 0;
-
-    const cnnX = Math.max(0, Math.min(f.w, r.x - this.biasX * biasAtten));
-    const cnnY = Math.max(0, Math.min(f.h, r.y - this.biasY * biasAtten));
-    // Re-evaluate blur at the actual located position so off-center tiny/fast targets don't falsely disable the anchor
-    this.blur = this.blurAtPos(f, cnnX, cnnY);
-
-    // ── anchor: re-register the exact selection EVERY crisp frame so even/odd jitter is impossible ──
-    let regX = cnnX;
-    let regY = cnnY;
+  private finalizeFrame(
+    f: TrackerFrame,
+    regX: number,
+    regY: number,
+    nw: number,
+    nh: number,
+    scoreVal: number,
+    wasSearching: boolean,
+    anchored: boolean,
+    anchoredFromRef: boolean,
+    ancW: number,
+    ancH: number,
+  ): StepOut {
     const sizeA = Math.max(this.rawTw, this.rawTh);
-    let anchored = false;
-    let anchoredFromRef = false;
-    const scaleDelta = Math.abs(this.tw / Math.max(1, this.w0) - 1) + Math.abs(this.th / Math.max(1, this.h0) - 1);
-    const ancW = !this.followSize || scaleDelta < 0.14 ? this.w0 : this.tw;
-    const ancH = !this.followSize || scaleDelta < 0.14 ? this.h0 : this.th;
-    const anchorOk = this.tune.anchor && this.anchor.ready && !wasSearching && this.blur < 0.28 && r.score >= 0.50 && this.frameNo >= 1 && this.frameNo - this.lastRelockFrame >= 1;
-    if (anchorOk) {
-      const radius = Math.max(6.5, Math.min(20, sizeA * 0.72));
-      let useRecent = this.anchorMiss >= 2;
-      let hit = this.anchor.locate(f, cnnX, cnnY, ancW, ancH, radius, false);
-      const isolatedMargin = this.anchor.ambiguity > 0.35 ? 0.24 : 0.16;
-      const refGood = !!hit && ((hit.zncc >= 0.68 && hit.margin >= (hit.zncc >= 0.78 ? 0.032 : 0.065)) || (hit.zncc >= 0.52 && hit.margin >= isolatedMargin));
-      if (refGood) {
-        useRecent = false;
-      } else if (useRecent) {
-        const hitRec = this.anchor.locate(f, cnnX, cnnY, ancW, ancH, radius, true);
-        if (hitRec && hitRec.zncc >= 0.84 && hitRec.margin >= (hitRec.zncc >= 0.90 ? 0.045 : 0.075)) {
-          hit = hitRec;
-        } else {
-          hit = null;
-        }
-      } else {
-        hit = null;
-      }
-      if (hit) {
-        const budget = Math.max(7.5, Math.min(18.0, sizeA * 0.72)) * (1 - 0.22 * this.anchor.ambiguity);
-        const pull = useRecent ? 0.80 : 0.97;
-        const ax = cnnX + Math.max(-budget, Math.min(budget, hit.dx)) * pull;
-        const ay = cnnY + Math.max(-budget, Math.min(budget, hit.dy)) * pull;
-        const move = Math.hypot(ax - this.rawPx, ay - this.rawPy);
-        const needRt = (move > 2.8 && move < radius + 8) || (move > 0.9 && (hit.margin < 0.11 || this.anchor.ambiguity > 0.35));
-        const rt = needRt ? this.anchor.roundTrip(f, this.rawPx, this.rawPy, ax, ay, ancW, ancH, Math.ceil(move) + 2) : 0;
-        if (rt <= Math.max(1.45, sizeA * 0.075)) {
-          regX = ax;
-          regY = ay;
-          anchored = true;
-          anchoredFromRef = !useRecent && hit.zncc >= 0.70;
-          this.anchorMiss = 0;
-        } else {
-          this.anchorMiss++;
-        }
-      } else {
-        this.anchorMiss++;
-      }
-    }
-
     const stepDist = Math.hypot(regX - this.rawPx, regY - this.rawPy);
-    const [nx, ny] = !wasSearching && r.score >= 0.34 && this.blur < 0.45
+    const [nx, ny] = !wasSearching && scoreVal >= 0.34 && this.blur < 0.45
       ? this.refineZeroDrift(f, regX, regY, stepDist, anchored)
       : [regX, regY];
-
-    // Update bounding box size cleanly ONLY on solid semantic matches (prevents tiny-target / partial-occlusion collapse)
-    let nw = this.rawTw;
-    let nh = this.rawTh;
-    if (r.score >= 0.48 || wasSearching) {
-      const minScaleW = this.w0 < 28 && r.score < 0.85 ? 0.65 : 0.22;
-      const minScaleH = this.h0 < 28 && r.score < 0.85 ? 0.65 : 0.22;
-      nw = Math.max(6, Math.min(f.w, Math.max(this.w0 * minScaleW, Math.min(this.w0 * 5.0, r.w))));
-      nh = Math.max(6, Math.min(f.h, Math.max(this.h0 * minScaleH, Math.min(this.h0 * 5.0, r.h))));
-    }
 
     if (!wasSearching) {
       const dx = nx - this.rawPx;
@@ -1790,14 +1559,18 @@ export class NanoTracker {
     };
 
     if (anchored) {
-      this.fx.setParams(2.8, 0.72);
-      this.fy.setParams(2.8, 0.72);
+      if (sizeA < 42) {
+        this.fx.setParams(3.2, 0.78);
+        this.fy.setParams(3.2, 0.78);
+      } else {
+        this.fx.setParams(2.8, 0.72);
+        this.fy.setParams(2.8, 0.72);
+      }
     } else {
       this.fx.setParams(1.4, 0.28);
       this.fy.setParams(1.4, 0.28);
     }
 
-    // Micro-deadzone before OneEuro so stationary scenes stay bit-exact; snap on true shake reversals so overlays never lag
     if (abruptMove) {
       this.fx.reset(nx);
       this.fy.reset(ny);
@@ -1807,7 +1580,7 @@ export class NanoTracker {
     } else if (!wasSearching && Math.hypot(nx - this.px, ny - this.py) < 0.16 && Math.hypot(this.vx, this.vy) < 0.28) {
       filterSize();
     } else {
-      const useVelFF = !wasSearching && !this.pixels.shake && (anchored || r.score >= 0.72) && Math.hypot(this.vx, this.vy) >= 0.45;
+      const useVelFF = !wasSearching && !this.pixels.shake && (anchored || scoreVal >= 0.72) && Math.hypot(this.vx, this.vy) >= 0.45;
       const ffVx = useVelFF ? this.vx + this.ax * 0.5 : 0;
       const ffVy = useVelFF ? this.vy + this.ay * 0.5 : 0;
       this.px = wasSearching ? nx : this.fx.filter(nx, 30, ffVx);
@@ -1820,17 +1593,400 @@ export class NanoTracker {
     this.samplePatch(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.patchPrev);
     this.hasPatchPrev = true;
 
-    // fold the measured centre into the motion filter, and point the pixel sensor at the new place
     if (wasSearching) this.kalman.reset(nx, ny);
-    else this.kalman.update(nx, ny, Math.min(1, r.score), sizeA);
+    else this.kalman.update(nx, ny, Math.min(1, scoreVal), sizeA);
     this.pixels.setLocal(this.rawPx, this.rawPy, this.rawTw, this.rawTh, Math.max(Math.hypot(this.vx, this.vy), stepDist));
     this.anchor.keepPrev(f);
-    // the slowly-updated anchor template learns only from crisp, frame-0-verified locks so it never ratchets off-target
-    if (anchoredFromRef && !wasSearching && this.blur < 0.25 && r.score >= 0.72 && (this.frameNo === 1 || this.frameNo % 4 === 0)) {
+    if (anchoredFromRef && !wasSearching && this.blur < 0.25 && scoreVal >= 0.72 && (this.frameNo === 1 || this.frameNo % 4 === 0)) {
       this.anchor.commit(f, nx, ny, ancW, ancH, this.frameNo === 1 ? 0.15 : 0.08);
     }
 
-    // Only invoke extra ONNX exemplar embedding when viewpoint/appearance genuinely shifted & target is solidly locked
+    return this.result(0, Math.min(1, scoreVal), false);
+  }
+
+  async step(f: TrackerFrame): Promise<StepOut> {
+    const hasGray = f.gray.length >= f.w * f.h;
+    if ((!hasGray && !this.requireRgba(f)) || !this.gallery.length) return this.result(1, 0, true);
+    this.frameNo++;
+    if (f.rgba && (this.frameNo === 1 || this.frameNo % 6 === 0)) this.mean(f);
+    this.trackLumaSource(f);
+    this.pixels.update(f, Math.max(this.rawTw, this.rawTh));
+    let preBlur = this.blurAt(f);
+    if (this.pixels.lOk) {
+      const lx = Math.max(0, Math.min(f.w, this.rawPx + this.pixels.ldx));
+      const ly = Math.max(0, Math.min(f.h, this.rawPy + this.pixels.ldy));
+      preBlur = Math.min(preBlur, this.blurAtPos(f, lx, ly));
+      if (preBlur >= 0.28 && Math.max(this.rawTw, this.rawTh) < 28) {
+        for (const [ox, oy] of [[4, 0], [-4, 0], [0, 4], [0, -4]]) {
+          const b = this.blurAtPos(f, Math.max(0, Math.min(f.w, lx + ox)), Math.max(0, Math.min(f.h, ly + oy)));
+          if (b < preBlur) preBlur = b;
+        }
+      }
+    } else if (this.pixels.gOk) {
+      const bGlo = this.blurAtPos(f, Math.max(0, Math.min(f.w, this.rawPx + this.pixels.gdx)), Math.max(0, Math.min(f.h, this.rawPy + this.pixels.gdy)));
+      if (bGlo < preBlur) preBlur = bGlo;
+    }
+    this.blur = preBlur;
+
+    const sum = this.rawTw + this.rawTh;
+    const sz = Math.max(12, Math.sqrt((this.rawTw + CONTEXT * sum) * (this.rawTh + CONTEXT * sum)));
+    const scaleZ = EXEMPLAR / sz;
+    const sx = sz * (INSTANCE / EXEMPLAR);
+
+    let r: DecodedHit | null = null;
+    let matchedView = 0;
+
+    if (this.searching === 0) {
+      const size0 = Math.max(this.rawTw, this.rawTh);
+      const kp = this.kalman.predict(size0);
+      const kalLeadX = kp.x - this.rawPx;
+      const kalLeadY = kp.y - this.rawPy;
+      const emaLeadX = this.vx + this.ax * 0.5;
+      const emaLeadY = this.vy + this.ay * 0.5;
+      let leadX = this.pixels.gOk && this.pixels.shake
+        ? this.pixels.gdx + this.relVx + 0.5 * this.relAx
+        : !this.pixels.shake && kp.sigma < size0 * 0.75
+          ? kalLeadX * 0.5 + emaLeadX * 0.5
+          : emaLeadX;
+      let leadY = this.pixels.gOk && this.pixels.shake
+        ? this.pixels.gdy + this.relVy + 0.5 * this.relAy
+        : !this.pixels.shake && kp.sigma < size0 * 0.75
+          ? kalLeadY * 0.5 + emaLeadY * 0.5
+          : emaLeadY;
+      const ancLeadW = this.w0;
+      const ancLeadH = this.h0;
+      let pixSafe = false;
+      if (this.tune.pixelLead && this.pixels.lOk && this.blur < 0.58) {
+        const disagree = Math.hypot(this.pixels.ldx - leadX, this.pixels.ldy - leadY);
+        if (this.pixels.shake || disagree <= Math.max(3, size0 * 0.12) || !this.anchor.ready) {
+          pixSafe = true;
+        } else {
+          const vxP = Math.max(0, Math.min(f.w, this.rawPx + leadX));
+          const vyP = Math.max(0, Math.min(f.h, this.rawPy + leadY));
+          const pxP = Math.max(0, Math.min(f.w, this.rawPx + this.pixels.ldx));
+          const pyP = Math.max(0, Math.min(f.h, this.rawPy + this.pixels.ldy));
+          const sVel = this.anchor.simRef(f, vxP, vyP, ancLeadW, ancLeadH);
+          const sPix = this.anchor.simRef(f, pxP, pyP, ancLeadW, ancLeadH);
+          if (sPix >= sVel - 0.10) {
+            pixSafe = true;
+          } else if (sVel < 0.55) {
+            const evVel = sVel + 0.55 * this.anchor.simColor(f, vxP, vyP, ancLeadW, ancLeadH);
+            const evPix = sPix + 0.55 * this.anchor.simColor(f, pxP, pyP, ancLeadW, ancLeadH);
+            if (evPix >= evVel - 0.12) pixSafe = true;
+          }
+        }
+        if (pixSafe) {
+          if (disagree > Math.max(3, size0 * 0.12)) {
+            leadX = this.pixels.ldx;
+            leadY = this.pixels.ldy;
+          }
+          this.kalman.observeVelocity(this.pixels.ldx, this.pixels.ldy, 0.5);
+        }
+      }
+      const speed = Math.hypot(this.vx, this.vy);
+      const predDisp = Math.hypot(leadX, leadY);
+      const predX = Math.max(0, Math.min(f.w, this.rawPx + leadX));
+      const predY = Math.max(0, Math.min(f.h, this.rawPy + leadY));
+
+      // ── Hybrid Visual-Inertial Fast-Step: sub-ms planar gray tracking between ONNX keyframes ──
+      const scaleDeltaFast = Math.abs(this.tw / Math.max(1, this.w0) - 1) + Math.abs(this.th / Math.max(1, this.h0) - 1);
+      const ancWFast = !this.followSize || scaleDeltaFast < 0.14 ? this.w0 : this.tw;
+      const ancHFast = !this.followSize || scaleDeltaFast < 0.14 ? this.h0 : this.th;
+      const onnxCadence = this.followSize && scaleDeltaFast >= 0.08 ? 8 : 12;
+      if (
+        this.tune.anchor &&
+        this.anchor.ready &&
+        this.maskMode === 'none' &&
+        this.frameNo >= 2 &&
+        this.frameNo - this.lastRelockFrame >= 2 &&
+        this.frameNo - this.lastOnnxFrame < onnxCadence &&
+        this.anchorMiss < 2
+      ) {
+        const radiusFast = this.pixels.shake
+          ? Math.max(18, Math.min(34, size0 * 1.65))
+          : Math.max(9, Math.min(26, size0 * 0.95));
+        const hit = this.anchor.locate(f, predX, predY, ancWFast, ancHFast, radiusFast, false);
+        const minZncc = this.anchor.ambiguity > 0.35 ? 0.82 : 0.77;
+        const minMargin = hit && hit.zncc >= 0.85 ? 0.032 : 0.055;
+        if (hit && hit.zncc >= minZncc && hit.margin >= minMargin) {
+          const candX = Math.max(0, Math.min(f.w, predX + hit.dx));
+          const candY = Math.max(0, Math.min(f.h, predY + hit.dy));
+          const candBlur = this.blurAtPos(f, candX, candY);
+          const move = Math.hypot(candX - this.rawPx, candY - this.rawPy);
+          const predErr = Math.hypot(hit.dx, hit.dy);
+          const reachFast = Math.max(28, size0 * 1.6, predDisp + radiusFast + 4);
+          if (candBlur < 0.28 && move <= reachFast && predErr <= radiusFast + 2) {
+            const needRt = predErr > 2.5 || hit.margin < 0.11 || this.anchor.ambiguity > 0.35;
+            const rt = needRt
+              ? this.anchor.roundTrip(f, this.rawPx, this.rawPy, candX, candY, ancWFast, ancHFast, Math.max(5, Math.ceil(predErr) + 2))
+              : 0;
+            if (rt <= Math.max(1.25, size0 * 0.065)) {
+              this.blur = candBlur;
+              const estScore = Math.min(1, hit.zncc * 1.05);
+              this.score = estScore;
+              this.anchorMiss = 0;
+              return this.finalizeFrame(f, candX, candY, this.rawTw, this.rawTh, estScore, false, true, true, ancWFast, ancHFast);
+            }
+          }
+        }
+      }
+
+      // ── Neural ONNX Keyframe / Escalation Path (materializes RGBA lazily only when running ORT) ──
+      if (!this.requireRgba(f)) return this.result(1, 0, true);
+      if (this.frameNo % 6 !== 0 && this.frameNo > 1) this.mean(f);
+      this.lastOnnxFrame = this.frameNo;
+
+      const dynWin = predDisp > size0 * 0.2 ? 0.08 : 0.16;
+      const reach = Math.max(4, (sx - size0) * 0.5);
+      const sharpLead = pixSafe;
+      const effSigma = sharpLead ? kp.sigma * 0.58 : kp.sigma;
+      const relSpeed = this.pixels.gOk && this.pixels.shake ? Math.hypot(this.relVx, this.relVy) : speed;
+      const effDisp = this.pixels.gOk && this.pixels.shake
+        ? Math.hypot(leadX - this.pixels.gdx - this.relVx, leadY - this.pixels.gdy - this.relVy)
+        : sharpLead
+          ? Math.hypot(leadX - this.pixels.ldx, leadY - this.pixels.ldy)
+          : predDisp;
+      const predRefMin = this.pixels.shake ? 0.52 + 0.20 * this.anchor.ambiguity : 0.42;
+      const predAnchored =
+        this.anchor.ready &&
+        this.blur < 0.30 &&
+        (this.anchor.simRef(f, predX, predY, ancLeadW, ancLeadH) >= predRefMin ||
+          (!this.pixels.shake && this.anchor.simColor(f, predX, predY, ancLeadW, ancLeadH) >= 0.82));
+      const tooUncertain =
+        this.tune.preEscalate && !predAnchored && (relSpeed > reach * 1.25 || effDisp > reach * 0.95 || effSigma > reach * 1.15);
+
+      let plausible1 = false;
+      let didDyn383 = false;
+      if (tooUncertain) {
+        didDyn383 = true;
+        this.lastEscalate = this.frameNo;
+        const resDyn = await this.evaluateDynamicGrid(f, predX, predY, sz, scaleZ, leadX, leadY);
+        if (this.isPlausibleLock(f, resDyn.hit, resDyn.viewIdx)) {
+          r = resDyn.hit;
+          matchedView = resDyn.viewIdx;
+          plausible1 = true;
+        }
+      }
+
+      if (!plausible1) {
+        const fbX = didDyn383 ? this.rawPx : predX;
+        const fbY = didDyn383 ? this.rawPy : predY;
+        const xf = await this.embed(this.crop(f, fbX, fbY, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
+        const res1 = await this.evalViewsOnFeature(xf, fbX, fbY, scaleZ, didDyn383 ? 0.0 : dynWin, true);
+        r = res1.hit;
+        matchedView = res1.viewIdx;
+        plausible1 = this.isPlausibleLock(f, r, matchedView);
+
+        const canEscalate = !didDyn383 && (this.frameNo - this.lastEscalate >= 2 || speed > size0 * 0.45);
+        if ((!plausible1 || r.score < 0.42) && canEscalate) {
+          this.lastEscalate = this.frameNo;
+          const lead = speed > size0 * 0.25 ? 1 : 0.35;
+          const searchCx = Math.max(0, Math.min(f.w, this.rawPx + (this.pixels.gOk && this.pixels.shake ? leadX : this.vx * lead)));
+          const searchCy = Math.max(0, Math.min(f.h, this.rawPy + (this.pixels.gOk && this.pixels.shake ? leadY : this.vy * lead)));
+          const resDyn = await this.evaluateDynamicGrid(f, searchCx, searchCy, sz, scaleZ, leadX, leadY);
+          if (this.isPlausibleLock(f, resDyn.hit, resDyn.viewIdx)) {
+            const h1 = plausible1 ? this.histSimAt(f, r.x, r.y, r.w, r.h, matchedView) : 0;
+            const q1 = plausible1 ? r.score * (0.62 + 0.38 * h1) : -1;
+            if (resDyn.quality > q1) {
+              r = resDyn.hit;
+              matchedView = resDyn.viewIdx;
+              plausible1 = true;
+            }
+          }
+        }
+      }
+
+      if (r && !plausible1) {
+        const prop = this.findGlobalAppearanceProposal(f);
+        if (prop) {
+          const xfProp = await this.embed(this.crop(f, prop.x, prop.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
+          const resProp = await this.evalViewsOnFeature(xfProp, prop.x, prop.y, scaleZ, 0.0, true);
+          const hProp = this.histSimAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h, resProp.viewIdx);
+          const cProp = this.histSimCoarseAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h);
+          const maxSm = Math.max(10, Math.max(resProp.hit.w, resProp.hit.h) * 0.85);
+          const vMag = Math.hypot(this.vx, this.vy);
+          const vs = vMag > maxSm ? maxSm / vMag : 1;
+          if (
+            this.isPlausibleLock(f, resProp.hit, resProp.viewIdx) &&
+            resProp.hit.score >= 0.56 &&
+            resProp.hit.psr >= 0.12 &&
+            (hProp >= 0.40 || cProp >= 0.65) &&
+            this.blurAnchorSimAt(f, resProp.hit.x, resProp.hit.y, resProp.hit.w, resProp.hit.h, this.vx * vs, this.vy * vs) >= 0.28
+          ) {
+            r = resProp.hit;
+            matchedView = resProp.viewIdx;
+            plausible1 = true;
+          }
+        }
+      }
+
+      if (!r || !plausible1) {
+        if (this.lastRelock && this.frameNo - this.lastRelock.frame <= 10) {
+          this.relockFails = Math.min(6, this.relockFails + 1);
+          this.ledger.note(this.lastRelock.x, this.lastRelock.y, size0 * 0.6, this.frameNo, 150);
+        }
+        this.lastRelock = null;
+        this.searching = 1;
+        this.lastGoodX = this.rawPx;
+        this.lastGoodY = this.rawPy;
+        this.lostVx = this.vx;
+        this.lostVy = this.vy;
+        this.vx *= 0.4;
+        this.vy *= 0.4;
+        this.relVx *= 0.5;
+        this.relVy *= 0.5;
+        this.score = 0;
+        return this.result(1, 0, false);
+      }
+    } else {
+      // ── UNIVERSAL OCCLUSION / EXIT / ANGLE-RECOVERY SEARCH (NEVER ABORTS MID-CLIP) ──
+      if (!this.requireRgba(f)) return this.result(1, 0, false);
+      this.mean(f);
+      this.lastOnnxFrame = this.frameNo;
+      this.searching++;
+
+      if (this.reacqCand && this.frameNo - this.reacqCand.age === 1) {
+        const xfCand = await this.embed(this.crop(f, this.reacqCand.x, this.reacqCand.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
+        const resCand = await this.evalViewsOnFeature(xfCand, this.reacqCand.x, this.reacqCand.y, scaleZ, 0.0, true);
+        if (this.acceptReacquire(f, resCand.hit, resCand.viewIdx)) {
+          r = resCand.hit;
+          matchedView = resCand.viewIdx;
+        } else {
+          this.reacqCand = null;
+        }
+      }
+
+      if (!r) {
+        const tileSpan = sz * (DYN_383 / EXEMPLAR) * 0.72;
+        const cols = Math.max(1, Math.ceil(f.w / Math.max(40, tileSpan)));
+        const rows = Math.max(1, Math.ceil(f.h / Math.max(40, tileSpan)));
+        const totalTiles = cols * rows;
+
+        const gmx = this.tune.pixelLead && this.pixels.gOk ? this.pixels.gdx : 0;
+        const gmy = this.tune.pixelLead && this.pixels.gOk ? this.pixels.gdy : 0;
+        let scanX = this.lastGoodX + gmx;
+        let scanY = this.lastGoodY + gmy;
+        const checkLastGood = this.searching % 3 === 1;
+        const checkPredVel = !checkLastGood && this.searching <= 5 && this.searching % 3 === 2 && Math.hypot(this.lostVx, this.lostVy) > 2;
+        if (checkPredVel) {
+          scanX = Math.max(0, Math.min(f.w, this.lastGoodX + this.lostVx * this.searching + gmx));
+          scanY = Math.max(0, Math.min(f.h, this.lastGoodY + this.lostVy * this.searching + gmy));
+        } else if (!checkLastGood) {
+          const tIdx = this.tileCursor % totalTiles;
+          this.tileCursor++;
+          const tr = Math.floor(tIdx / cols);
+          const tc = tIdx % cols;
+          scanX = ((tc + 0.5) / cols) * f.w;
+          scanY = ((tr + 0.5) / rows) * f.h;
+        }
+
+        const resScan = await this.evaluateDynamicGrid(f, scanX, scanY, sz, scaleZ, 0, 0);
+        if (this.acceptReacquire(f, resScan.hit, resScan.viewIdx)) {
+          r = resScan.hit;
+          matchedView = resScan.viewIdx;
+        } else {
+          const prop = (this.searching <= 4 || this.searching % 2 === 0) ? this.findGlobalAppearanceProposal(f) : null;
+          if (prop && Math.hypot(prop.x - scanX, prop.y - scanY) > sx * 0.25) {
+            const xfProp = await this.embed(this.crop(f, prop.x, prop.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
+            const resProp = await this.evalViewsOnFeature(xfProp, prop.x, prop.y, scaleZ, 0.0, true);
+            if (this.acceptReacquire(f, resProp.hit, resProp.viewIdx)) {
+              r = resProp.hit;
+              matchedView = resProp.viewIdx;
+            }
+          }
+        }
+      }
+
+      if (!r) {
+        this.vx *= 0.5;
+        this.vy *= 0.5;
+        this.score = 0;
+        return this.result(1, 0, false);
+      }
+    }
+    if (!r) return this.result(1, 0, false);
+
+    const wasSearching = this.searching > 0;
+    this.searching = 0;
+    this.reacqCand = null;
+    this.score = r.score;
+    this.activeViewIdx = matchedView;
+    this.gallery[matchedView].lastUsed = this.frameNo;
+    if (wasSearching) {
+      this.lastRelock = { x: r.x, y: r.y, frame: this.frameNo };
+      this.lastRelockFrame = this.frameNo;
+    }
+
+    const scaleToInit = Math.hypot(r.w, r.h) / Math.max(1, Math.hypot(this.w0, this.h0));
+    let biasAtten = matchedView === 0
+      ? Math.min(1, r.score / Math.max(0.5, this.baseScore)) * Math.max(0, 1 - Math.abs(scaleToInit - 1) * 1.8)
+      : 0;
+    if (wasSearching) biasAtten = 0;
+
+    const cnnX = Math.max(0, Math.min(f.w, r.x - this.biasX * biasAtten));
+    const cnnY = Math.max(0, Math.min(f.h, r.y - this.biasY * biasAtten));
+    this.blur = this.blurAtPos(f, cnnX, cnnY);
+
+    let regX = cnnX;
+    let regY = cnnY;
+    const sizeA = Math.max(this.rawTw, this.rawTh);
+    let anchored = false;
+    let anchoredFromRef = false;
+    const scaleDelta = Math.abs(this.tw / Math.max(1, this.w0) - 1) + Math.abs(this.th / Math.max(1, this.h0) - 1);
+    const ancW = !this.followSize || scaleDelta < 0.14 ? this.w0 : this.tw;
+    const ancH = !this.followSize || scaleDelta < 0.14 ? this.h0 : this.th;
+    const anchorOk = this.tune.anchor && this.anchor.ready && !wasSearching && this.blur < 0.28 && r.score >= 0.50 && this.frameNo >= 1 && this.frameNo - this.lastRelockFrame >= 1;
+    if (anchorOk) {
+      const radius = Math.max(6.5, Math.min(20, sizeA * 0.72));
+      let useRecent = this.anchorMiss >= 2;
+      let hit = this.anchor.locate(f, cnnX, cnnY, ancW, ancH, radius, false);
+      const isolatedMargin = this.anchor.ambiguity > 0.35 ? 0.24 : 0.16;
+      const refGood = !!hit && ((hit.zncc >= 0.68 && hit.margin >= (hit.zncc >= 0.78 ? 0.032 : 0.065)) || (hit.zncc >= 0.52 && hit.margin >= isolatedMargin));
+      if (refGood) {
+        useRecent = false;
+      } else if (useRecent) {
+        const hitRec = this.anchor.locate(f, cnnX, cnnY, ancW, ancH, radius, true);
+        if (hitRec && hitRec.zncc >= 0.84 && hitRec.margin >= (hitRec.zncc >= 0.90 ? 0.045 : 0.075)) {
+          hit = hitRec;
+        } else {
+          hit = null;
+        }
+      } else {
+        hit = null;
+      }
+      if (hit) {
+        const budget = Math.max(7.5, Math.min(18.0, sizeA * 0.72)) * (1 - 0.22 * this.anchor.ambiguity);
+        const pull = useRecent ? 0.80 : 0.97;
+        const ax = cnnX + Math.max(-budget, Math.min(budget, hit.dx)) * pull;
+        const ay = cnnY + Math.max(-budget, Math.min(budget, hit.dy)) * pull;
+        const move = Math.hypot(ax - this.rawPx, ay - this.rawPy);
+        const needRt = (move > 2.8 && move < radius + 8) || (move > 0.9 && (hit.margin < 0.11 || this.anchor.ambiguity > 0.35));
+        const rt = needRt ? this.anchor.roundTrip(f, this.rawPx, this.rawPy, ax, ay, ancW, ancH, Math.ceil(move) + 2) : 0;
+        if (rt <= Math.max(1.45, sizeA * 0.075)) {
+          regX = ax;
+          regY = ay;
+          anchored = true;
+          anchoredFromRef = !useRecent && hit.zncc >= 0.70;
+          this.anchorMiss = 0;
+        } else {
+          this.anchorMiss++;
+        }
+      } else {
+        this.anchorMiss++;
+      }
+    }
+
+    let nw = this.rawTw;
+    let nh = this.rawTh;
+    if (r.score >= 0.48 || wasSearching) {
+      const minScaleW = this.w0 < 28 && r.score < 0.85 ? 0.65 : 0.22;
+      const minScaleH = this.h0 < 28 && r.score < 0.85 ? 0.65 : 0.22;
+      nw = Math.max(6, Math.min(f.w, Math.max(this.w0 * minScaleW, Math.min(this.w0 * 5.0, r.w))));
+      nh = Math.max(6, Math.min(f.h, Math.max(this.h0 * minScaleH, Math.min(this.h0 * 5.0, r.h))));
+    }
+
+    const out = this.finalizeFrame(f, regX, regY, nw, nh, r.score, wasSearching, anchored, anchoredFromRef, ancW, ancH);
+
     if (
       !wasSearching &&
       this.blur < 0.30 &&
@@ -1841,6 +1997,6 @@ export class NanoTracker {
       await this.maybeAddGalleryView(f, r);
     }
 
-    return this.result(0, Math.min(1, r.score), false);
+    return out;
   }
 }

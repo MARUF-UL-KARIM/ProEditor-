@@ -57,7 +57,18 @@ export class CameraShakeEstimator {
   private sampleFrame(f: TrackerFrame, dst: Float32Array, gw: number, gh: number) {
     const fw = f.w;
     const fh = f.h;
-    if (f.rgba) {
+    if (f.gray.length >= fw * fh) {
+      const gray = f.gray;
+      for (let y = 0; y < gh; y++) {
+        const sy = Math.min(fh - 1, Math.floor(((y + 0.5) * fh) / gh));
+        const row = sy * fw;
+        const off = y * gw;
+        for (let x = 0; x < gw; x++) {
+          const sx = Math.min(fw - 1, Math.floor(((x + 0.5) * fw) / gw));
+          dst[off + x] = gray[row + sx];
+        }
+      }
+    } else if (f.rgba) {
       const rgba = f.rgba;
       for (let y = 0; y < gh; y++) {
         const sy = Math.min(fh - 1, Math.floor(((y + 0.5) * fh) / gh));
@@ -67,17 +78,6 @@ export class CameraShakeEstimator {
           const sx = Math.min(fw - 1, Math.floor(((x + 0.5) * fw) / gw));
           const p = (row + sx) << 2;
           dst[off + x] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) * 0.00390625;
-        }
-      }
-    } else if (f.gray.length >= fw * fh) {
-      const gray = f.gray;
-      for (let y = 0; y < gh; y++) {
-        const sy = Math.min(fh - 1, Math.floor(((y + 0.5) * fh) / gh));
-        const row = sy * fw;
-        const off = y * gw;
-        for (let x = 0; x < gw; x++) {
-          const sx = Math.min(fw - 1, Math.floor(((x + 0.5) * fw) / gw));
-          dst[off + x] = gray[row + sx];
         }
       }
     }

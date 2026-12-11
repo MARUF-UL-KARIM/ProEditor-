@@ -73,15 +73,26 @@ jobs:
           bun add --no-save @capacitor/core@^7.0.0 @capacitor/android@^7.0.0 @capacitor/cli@^7.0.0
           test -d node_modules/@capacitor/android/capacitor
 
-      - name: Restore WASM runtimes and build web bundle
+      - name: Restore WASM runtimes, bundle models, and build web bundle
         env:
           CI: 'true'
+          OFFCUT_BUNDLE_MODELS: '1'
           NODE_OPTIONS: '--max-old-space-size=4096'
         run: |
           set -euo pipefail
           node scripts/setup-assets.mjs
           npm run build
           test -f dist/index.html
+          test -s dist/ort/ort-wasm-simd-threaded.jsep.wasm
+          test -s dist/ort/ort-wasm-simd-threaded.jsep.mjs
+          test -s dist/mediapipe/wasm/vision_wasm_internal.wasm
+          test -s dist/mediapipe/wasm/vision_wasm_internal.js
+          test -s dist/mediapipe/selfie_multiclass_256x256.tflite
+          test -s dist/mediapipe/models/face_landmarker.task
+          test -s dist/mediapipe/models/hand_landmarker.task
+          test -s dist/mediapipe/models/pose_landmarker_lite.task
+          test -s dist/models/tracking/nanotrack_backbone_dyn.onnx
+          test -s dist/models/tracking/nanotrack_head_sim.onnx
 
       - name: Generate and configure Capacitor Android project
         env:
@@ -145,6 +156,9 @@ jobs:
           manifest_path = 'android/app/src/main/AndroidManifest.xml'
           mf = open(manifest_path, 'r', encoding='utf-8').read()
           perms = [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+              '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
@@ -180,6 +194,7 @@ jobs:
           import android.provider.MediaStore;
           import android.util.Base64;
           import android.webkit.JavascriptInterface;
+          import android.webkit.PermissionRequest;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.widget.Toast;
@@ -188,6 +203,7 @@ jobs:
           import androidx.core.content.ContextCompat;
 
           import com.getcapacitor.BridgeActivity;
+          import com.getcapacitor.BridgeWebChromeClient;
 
           import java.io.File;
           import java.io.FileOutputStream;
@@ -231,12 +247,36 @@ jobs:
                       settings.setDomStorageEnabled(true);
                       settings.setAllowFileAccess(true);
                       settings.setAllowContentAccess(true);
+                      webView.setWebChromeClient(new BridgeWebChromeClient(bridge) {
+                          @Override
+                          public void onPermissionRequest(final PermissionRequest request) {
+                              if (request == null) return;
+                              String[] res = request.getResources();
+                              boolean audioOnly = res != null && res.length > 0;
+                              if (res != null) {
+                                  for (String r : res) {
+                                      if (!PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
+                                          audioOnly = false;
+                                          break;
+                                      }
+                                  }
+                              }
+                              if (audioOnly && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                  runOnUiThread(() -> request.grant(res));
+                                  return;
+                              }
+                              super.onPermissionRequest(request);
+                          }
+                      });
                       webView.addJavascriptInterface(new OffcutAndroidBridge(), "__offcutAndroid");
                   }
               }
 
               private void requestMediaPermissions() {
                   List<String> needed = new ArrayList<>();
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.RECORD_AUDIO);
+                  }
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                       String[] perms = new String[] {
                           Manifest.permission.READ_MEDIA_VIDEO,

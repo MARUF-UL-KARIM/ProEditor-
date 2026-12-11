@@ -55,12 +55,12 @@ export function snapshotVideoFrame(el: HTMLVideoElement, w: number, h: number): 
   }
 }
 
-const G_W = 32;
-const G_H = 18;
-const R_W = 16;
-const R_H = 16;
+export const G_W = 32;
+export const G_H = 18;
+export const R_W = 16;
+export const R_H = 16;
 
-interface GridSig {
+export interface GridSig {
   luma: Float32Array;
   meanL: number;
   cb: Float32Array;
@@ -69,7 +69,15 @@ interface GridSig {
   sy: Int32Array;
 }
 
-function buildGridSig(img: ImageData, gw: number, gh: number, x0Norm: number, y0Norm: number, x1Norm: number, y1Norm: number): GridSig {
+export function buildGridSig(
+  img: { width: number; height: number; data: Uint8ClampedArray | Uint8Array },
+  gw: number,
+  gh: number,
+  x0Norm: number,
+  y0Norm: number,
+  x1Norm: number,
+  y1Norm: number,
+): GridSig {
   const { width: w, height: h, data } = img;
   const n = gw * gh;
   const luma = new Float32Array(n);
@@ -105,7 +113,7 @@ function buildGridSig(img: ImageData, gw: number, gh: number, x0Norm: number, y0
   return { luma, meanL: sumL / n, cb, cr, sx, sy };
 }
 
-function gridDiff(img: ImageData, ref: GridSig): number {
+export function gridDiff(img: { width: number; data: Uint8ClampedArray | Uint8Array }, ref: GridSig): number {
   const { width: w, data } = img;
   const gw = ref.sx.length;
   const gh = ref.sy.length;
@@ -240,9 +248,9 @@ export function analysisSize(asset: Pick<Asset, 'width' | 'height'>, longSide: n
   return { w: even(aw), h: even(ah) };
 }
 
-type PlaneLayout = { offset: number; stride: number };
+export type PlaneLayout = { offset: number; stride: number };
 
-const SUPPORTED_COPY_FORMATS = new Set(['I420', 'I420A', 'NV12', 'RGBA', 'RGBX', 'BGRA', 'BGRX']);
+export const SUPPORTED_COPY_FORMATS = new Set(['I420', 'I420A', 'NV12', 'RGBA', 'RGBX', 'BGRA', 'BGRX']);
 
 /** Draw a VideoFrame into an analysis-sized 2D canvas applying container rotation and horizontal flip. */
 function drawVideoFrame(ctx: CanvasRenderingContext2D, vf: VideoFrame, w: number, h: number, rotation: number, flip: boolean) {
@@ -338,11 +346,122 @@ function getSampleCoords(vw: number, vh: number, vx: number, vy: number, rot: nu
 }
 
 /**
+ * Directly resample ONLY the luma (Y plane for I420/I420A/NV12, or luminance for RGBA/BGRA) into preallocated `out`
+ * (0..255 float luma matching `grayFromRGBA`), skipping all chroma conversion (~0.2ms @ 540p).
+ */
+export function sampleRawToGray(
+  raw: Uint8Array,
+  layouts: PlaneLayout[],
+  fmt: string,
+  vw: number,
+  vh: number,
+  vx: number,
+  vy: number,
+  rot: number,
+  flip: boolean,
+  fullRange: boolean,
+  w: number,
+  h: number,
+  out: Float32Array,
+): Float32Array {
+  const swapXY = rot === 90 || rot === 270;
+  const { oneTap, xCoords0, xCoords1, yCoords0, yCoords1 } = getSampleCoords(vw, vh, vx, vy, rot, flip, w, h);
+
+  if (fmt === 'RGBA' || fmt === 'RGBX' || fmt === 'BGRA' || fmt === 'BGRX') {
+    const off0 = layouts[0].offset;
+    const str0 = layouts[0].stride;
+    const bgr = fmt === 'BGRA' || fmt === 'BGRX';
+    const rCh = bgr ? 2 : 0;
+    const bCh = bgr ? 0 : 2;
+    let di = 0;
+    if (!swapXY && oneTap) {
+      for (let oy = 0; oy < h; oy++) {
+        const row0 = off0 + yCoords0[oy] * str0;
+        for (let ox = 0; ox < w; ox++) {
+          const p00 = row0 + (xCoords0[ox] << 2);
+          out[di++] = (77 * raw[p00 + rCh] + 150 * raw[p00 + 1] + 29 * raw[p00 + bCh]) * 0.00390625;
+        }
+      }
+    } else if (!swapXY) {
+      const inv = 0.00390625 * 0.25;
+      for (let oy = 0; oy < h; oy++) {
+        const row0 = off0 + yCoords0[oy] * str0;
+        const row1 = off0 + yCoords1[oy] * str0;
+        for (let ox = 0; ox < w; ox++) {
+          const c0 = xCoords0[ox] << 2;
+          const c1 = xCoords1[ox] << 2;
+          const p00 = row0 + c0, p01 = row0 + c1, p10 = row1 + c0, p11 = row1 + c1;
+          const rs = raw[p00 + rCh] + raw[p01 + rCh] + raw[p10 + rCh] + raw[p11 + rCh];
+          const gs = raw[p00 + 1] + raw[p01 + 1] + raw[p10 + 1] + raw[p11 + 1];
+          const bs = raw[p00 + bCh] + raw[p01 + bCh] + raw[p10 + bCh] + raw[p11 + bCh];
+          out[di++] = (77 * rs + 150 * gs + 29 * bs) * inv;
+        }
+      }
+    } else {
+      const inv = 0.00390625 * 0.25;
+      for (let oy = 0; oy < h; oy++) {
+        const sx0 = yCoords0[oy] << 2;
+        const sx1 = yCoords1[oy] << 2;
+        for (let ox = 0; ox < w; ox++) {
+          const row0 = off0 + xCoords0[ox] * str0;
+          const row1 = off0 + xCoords1[ox] * str0;
+          const p00 = row0 + sx0, p01 = row0 + sx1, p10 = row1 + sx0, p11 = row1 + sx1;
+          const rs = raw[p00 + rCh] + raw[p01 + rCh] + raw[p10 + rCh] + raw[p11 + rCh];
+          const gs = raw[p00 + 1] + raw[p01 + 1] + raw[p10 + 1] + raw[p11 + 1];
+          const bs = raw[p00 + bCh] + raw[p01 + bCh] + raw[p10 + bCh] + raw[p11 + bCh];
+          out[di++] = (77 * rs + 150 * gs + 29 * bs) * inv;
+        }
+      }
+    }
+    return out;
+  }
+
+  // Planar / semi-planar YUV -> read Y plane only!
+  const yOff = layouts[0].offset;
+  const yStr = layouts[0].stride;
+  const scale = fullRange ? 1 : 255 / 219;
+  const bias = fullRange ? 0 : 16;
+  let di = 0;
+  if (!swapXY && oneTap) {
+    for (let oy = 0; oy < h; oy++) {
+      const yRow = yOff + yCoords0[oy] * yStr;
+      for (let ox = 0; ox < w; ox++) {
+        const v = (raw[yRow + xCoords0[ox]] - bias) * scale;
+        out[di++] = v < 0 ? 0 : v > 255 ? 255 : v;
+      }
+    }
+  } else if (!swapXY) {
+    const qScale = scale * 0.25;
+    for (let oy = 0; oy < h; oy++) {
+      const r0 = yOff + yCoords0[oy] * yStr;
+      const r1 = yOff + yCoords1[oy] * yStr;
+      for (let ox = 0; ox < w; ox++) {
+        const x0 = xCoords0[ox], x1 = xCoords1[ox];
+        const v = ((raw[r0 + x0] + raw[r0 + x1] + raw[r1 + x0] + raw[r1 + x1]) * 0.25 - bias) * scale;
+        out[di++] = v < 0 ? 0 : v > 255 ? 255 : v;
+      }
+    }
+    void qScale;
+  } else {
+    for (let oy = 0; oy < h; oy++) {
+      const sy0 = yCoords0[oy], sy1 = yCoords1[oy];
+      for (let ox = 0; ox < w; ox++) {
+        const r0 = yOff + xCoords0[ox] * yStr;
+        const r1 = yOff + xCoords1[ox] * yStr;
+        const v = ((raw[r0 + sy0] + raw[r0 + sy1] + raw[r1 + sy0] + raw[r1 + sy1]) * 0.25 - bias) * scale;
+        out[di++] = v < 0 ? 0 : v > 255 ? 255 : v;
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Directly resample + color-convert a WebCodecs VideoFrame (`I420`, `I420A`, `NV12`, `RGBA`, `RGBX`, `BGRA`, `BGRX`)
- * into a fresh `(w, h)` RGBA `ImageData` buffer in pure CPU RAM — bypassing GPU 2D Canvas `getImageData` stalls.
+ * into a `(w, h)` RGBA buffer in pure CPU RAM — bypassing GPU 2D Canvas `getImageData` stalls.
  * Uses 4-tap footprint averaging when downscaling so edge gradients remain crisp and anti-aliased.
  */
-function sampleToImageData(
+export function sampleRawToRgba(
   raw: Uint8Array,
   layouts: PlaneLayout[],
   fmt: string,
@@ -356,8 +475,9 @@ function sampleToImageData(
   fullRange: boolean,
   w: number,
   h: number,
-): ImageData {
-  const dst = new Uint8ClampedArray(w * h * 4);
+  dstBuf?: Uint8ClampedArray,
+): Uint8ClampedArray {
+  const dst = dstBuf && dstBuf.length >= w * h * 4 ? dstBuf : new Uint8ClampedArray(w * h * 4);
   const swapXY = rot === 90 || rot === 270;
   const { oneTap, xCoords0, xCoords1, yCoords0, yCoords1 } = getSampleCoords(vw, vh, vx, vy, rot, flip, w, h);
 
@@ -411,7 +531,7 @@ function sampleToImageData(
         }
       }
     }
-    return new ImageData(dst, w, h);
+    return dst;
   }
 
   // Planar I420 / I420A or semi-planar NV12 -> fixed-point BT.709 / BT.601 RGB
@@ -504,8 +624,26 @@ function sampleToImageData(
       }
     }
   }
+  return dst;
+}
 
-  return new ImageData(dst, w, h);
+function sampleToImageData(
+  raw: Uint8Array,
+  layouts: PlaneLayout[],
+  fmt: string,
+  vw: number,
+  vh: number,
+  vx: number,
+  vy: number,
+  rot: number,
+  flip: boolean,
+  matrix: string | null | undefined,
+  fullRange: boolean,
+  w: number,
+  h: number,
+): ImageData {
+  const dst = sampleRawToRgba(raw, layouts, fmt, vw, vh, vx, vy, rot, flip, matrix, fullRange, w, h);
+  return new ImageData(dst as Uint8ClampedArray<ArrayBuffer>, w, h);
 }
 
 /** Direct WebCodecs decoder over EncodedPacketSink so Android skips mediabunny's full-res GPU canvas copy. */
@@ -561,7 +699,7 @@ async function openDirectWebCodecsSource(
       (await packetSink.getFirstKeyPacket({ verifyKeyPackets: true }));
     if (!keyPacket || keyPacket.sideData?.alpha) throw new Error('fallback to sample sink');
 
-    const MAX_QUEUE = 8;
+    const MAX_QUEUE = 24;
     const ready: { t: number; img: ImageData }[] = [];
     let rawScratch: Uint8Array | null = null;
     let opaqueCanvas: HTMLCanvasElement | null = null;

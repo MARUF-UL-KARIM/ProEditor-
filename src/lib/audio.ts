@@ -66,20 +66,63 @@ async function decodeAudioWithMediabunny(blob: Blob): Promise<AudioBuffer | null
   }
 }
 
-function isValidMpegHeader(bytes: Uint8Array, i: number): boolean {
-  if (i + 3 >= bytes.length) return false;
-  if (bytes[i] !== 0xff || (bytes[i + 1] & 0xe0) !== 0xe0) return false;
+const MPEG1_L1 = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0];
+const MPEG1_L2 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0];
+const MPEG1_L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+const MPEG2_L1 = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0];
+const MPEG2_L23 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+const SR_MPEG1 = [44100, 48000, 32000, 0];
+const SR_MPEG2 = [22050, 24000, 16000, 0];
+const SR_MPEG25 = [11025, 12000, 8000, 0];
+
+function isKnownNonMpegContainer(b: Uint8Array): boolean {
+  if (b.length < 4) return true;
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return true; // EBML / WebM / MKV
+  if (b[0] === 0x4f && b[1] === 0x67 && b[2] === 0x67 && b[3] === 0x53) return true; // OggS
+  if (b[0] === 0x66 && b[1] === 0x4c && b[2] === 0x61 && b[3] === 0x43) return true; // fLaC
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) return true; // RIFF (WAV/AVI/WEBP)
+  if (b[0] === 0x46 && b[1] === 0x4f && b[2] === 0x52 && b[3] === 0x4d) return true; // FORM (AIFF)
+  if (b[0] === 0x63 && b[1] === 0x61 && b[2] === 0x66 && b[3] === 0x66) return true; // caff
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return true; // PNG
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return true; // JPEG
+  if (b.length >= 12 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) return true; // MP4 / MOV / M4A ftyp
+  return false;
+}
+
+function mpegFrameSize(bytes: Uint8Array, i: number): number {
+  if (i + 3 >= bytes.length) return 0;
+  if (bytes[i] !== 0xff || (bytes[i + 1] & 0xe0) !== 0xe0) return 0;
   const ver = (bytes[i + 1] >> 3) & 3;
   const layer = (bytes[i + 1] >> 1) & 3;
   const bitrateIdx = (bytes[i + 2] >> 4) & 0x0f;
   const srIdx = (bytes[i + 2] >> 2) & 0x03;
-  return ver !== 1 && layer !== 0 && bitrateIdx !== 0 && bitrateIdx !== 0x0f && srIdx !== 3;
+  const pad = (bytes[i + 2] >> 1) & 1;
+  if (ver === 1 || layer === 0 || bitrateIdx === 0 || bitrateIdx === 0x0f || srIdx === 3) return 0;
+
+  const sr = ver === 3 ? SR_MPEG1[srIdx] : ver === 2 ? SR_MPEG2[srIdx] : SR_MPEG25[srIdx];
+  if (!sr) return 0;
+
+  let kbps = 0;
+  if (ver === 3) {
+    kbps = layer === 3 ? MPEG1_L1[bitrateIdx] : layer === 2 ? MPEG1_L2[bitrateIdx] : MPEG1_L3[bitrateIdx];
+  } else {
+    kbps = layer === 3 ? MPEG2_L1[bitrateIdx] : MPEG2_L23[bitrateIdx];
+  }
+  if (!kbps) return 0;
+
+  const bps = kbps * 1000;
+  if (layer === 3) return Math.floor((12 * bps) / sr + pad) * 4; // Layer I
+  const coef = ver === 3 || layer === 2 ? 144 : 72; // 1152/8=144 (MPEG1 L2/3, MPEG2 L2), 576/8=72 (MPEG2/2.5 L3)
+  return Math.floor((coef * bps) / sr) + pad;
 }
 
 export function findMpegAudioOffset(bytes: Uint8Array): number {
+  if (isKnownNonMpegContainer(bytes)) return -1;
   let start = 0;
+  let hasId3 = false;
   // Skip ID3v2 header if present (including unsynced/broken lengths bounded cleanly)
   if (bytes.length >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    hasId3 = true;
     const id3Size =
       ((bytes[6] & 0x7f) << 21) |
       ((bytes[7] & 0x7f) << 14) |
@@ -89,20 +132,56 @@ export function findMpegAudioOffset(bytes: Uint8Array): number {
     const candidate = 10 + id3Size + (hasFooter ? 10 : 0);
     if (candidate > 10 && candidate < bytes.length - 4) start = candidate;
   }
-  const limit = Math.min(bytes.length - 4, start + 65536);
-  for (let i = start; i < limit; i++) {
-    if (isValidMpegHeader(bytes, i)) return i;
-  }
-  if (start > 0) {
-    const fallbackLimit = Math.min(bytes.length - 4, 65536);
-    for (let i = 0; i < fallbackLimit; i++) {
-      if (isValidMpegHeader(bytes, i)) return i;
+  const scanRange = (from: number): number => {
+    const limit = Math.min(bytes.length - 4, from + 65536);
+    for (let i = from; i < limit; i++) {
+      const len1 = mpegFrameSize(bytes, i);
+      if (len1 < 21) continue;
+      const nextPos = i + len1;
+      if (nextPos + 4 <= bytes.length) {
+        const len2 = mpegFrameSize(bytes, nextPos);
+        if (len2 >= 21 && ((bytes[i + 1] ^ bytes[nextPos + 1]) & 0xfe) === 0) return i;
+      } else if (hasId3 && i === from) {
+        return i;
+      }
     }
-  }
+    return -1;
+  };
+  const found = scanRange(start);
+  if (found >= 0) return found;
+  if (start > 0) return scanRange(0);
   return -1;
 }
 
+function trimMpegTrailingTags(data: Uint8Array): Uint8Array {
+  let end = data.length;
+  // Trim trailing ID3v1 tag ('TAG' at end - 128)
+  if (end >= 128 && data[end - 128] === 0x54 && data[end - 127] === 0x41 && data[end - 126] === 0x47) {
+    end -= 128;
+  }
+  // Trim trailing APEv2 tag ('APETAGEX' footer at end - 32)
+  if (
+    end >= 32 &&
+    data[end - 32] === 0x41 &&
+    data[end - 31] === 0x50 &&
+    data[end - 30] === 0x45 &&
+    data[end - 29] === 0x54 &&
+    data[end - 28] === 0x41 &&
+    data[end - 27] === 0x47 &&
+    data[end - 26] === 0x45 &&
+    data[end - 25] === 0x58
+  ) {
+    const dv = new DataView(data.buffer, data.byteOffset + end - 20, 4);
+    const apeSize = dv.getUint32(0, true);
+    if (apeSize >= 32 && apeSize + 32 <= end) end -= apeSize + 32;
+  }
+  return end < data.length ? data.subarray(0, end) : data;
+}
+
 async function decodeMp3WithWasm(bytes: Uint8Array): Promise<AudioBuffer | null> {
+  const syncOff = findMpegAudioOffset(bytes);
+  if (syncOff < 0) return null;
+
   let decoder: { ready: Promise<void>; decode: (d: Uint8Array) => { channelData: Float32Array[]; samplesDecoded: number; sampleRate: number }; free: () => void } | null = null;
   try {
     const { MPEGDecoder } = await import('mpg123-decoder');
@@ -110,8 +189,8 @@ async function decodeMp3WithWasm(bytes: Uint8Array): Promise<AudioBuffer | null>
     decoder = dec;
     await dec.ready;
 
-    const syncOff = findMpegAudioOffset(bytes);
-    const data = syncOff > 0 ? bytes.subarray(syncOff) : bytes;
+    const data = trimMpegTrailingTags(syncOff > 0 ? bytes.subarray(syncOff) : bytes);
+    if (data.length < 24) return null;
 
     const CHUNK = 512 * 1024;
     const pieces: Float32Array[][] = [];
@@ -119,17 +198,27 @@ async function decodeMp3WithWasm(bytes: Uint8Array): Promise<AudioBuffer | null>
     let sampleRate = 44100;
     let channels = 0;
 
-    for (let pos = 0; pos < data.length; pos += CHUNK) {
-      const slice = data.subarray(pos, Math.min(data.length, pos + CHUNK));
-      const res = dec.decode(slice);
-      if (res.samplesDecoded > 0 && res.channelData.length > 0) {
-        if (!channels) {
-          channels = res.channelData.length;
-          sampleRate = res.sampleRate || 44100;
+    // mpg123-decoder logs synchronous console.error("mpg123-decoder: -1 MPG123_ERR") on minor junk/sync gaps even when recovery succeeds
+    const origErr = console.error;
+    console.error = (...args: unknown[]) => {
+      if (typeof args[0] === 'string' && args[0].startsWith('mpg123-decoder:')) return;
+      origErr.apply(console, args);
+    };
+    try {
+      for (let pos = 0; pos < data.length; pos += CHUNK) {
+        const slice = data.subarray(pos, Math.min(data.length, pos + CHUNK));
+        const res = dec.decode(slice);
+        if (res.samplesDecoded > 0 && res.channelData.length > 0) {
+          if (!channels) {
+            channels = res.channelData.length;
+            sampleRate = res.sampleRate || 44100;
+          }
+          pieces.push(res.channelData.map((ch) => ch.slice()));
+          totalSamples += res.samplesDecoded;
         }
-        pieces.push(res.channelData.map((ch) => ch.slice()));
-        totalSamples += res.samplesDecoded;
       }
+    } finally {
+      console.error = origErr;
     }
 
     if (totalSamples <= 0 || !channels) return null;
@@ -180,12 +269,7 @@ export async function decodeAudio(blob: Blob): Promise<AudioBuffer | null> {
 
   const u8 = new Uint8Array(ab);
   const mpegOff = findMpegAudioOffset(u8);
-  const looksMp3 =
-    /mpeg|mp3/i.test(blob.type || '') ||
-    (u8.length >= 3 && u8[0] === 0x49 && u8[1] === 0x44 && u8[2] === 0x33) ||
-    mpegOff >= 0;
-
-  if (looksMp3) {
+  if (mpegOff >= 0) {
     if (mpegOff > 0) {
       try {
         const stripped = ab.slice(mpegOff);
@@ -198,11 +282,7 @@ export async function decodeAudio(blob: Blob): Promise<AudioBuffer | null> {
     if (wasmBuf) return wasmBuf;
   }
 
-  const mbBuf = await decodeAudioWithMediabunny(blob);
-  if (mbBuf) return mbBuf;
-
-  // Final attempt with mpg123 WASM in case an oddly packaged container held MPEG audio
-  return await decodeMp3WithWasm(u8);
+  return await decodeAudioWithMediabunny(blob);
 }
 
 export function computePeaks(buf: AudioBuffer): Float32Array {

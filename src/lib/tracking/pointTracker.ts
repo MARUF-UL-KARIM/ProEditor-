@@ -43,6 +43,7 @@ import {
   type LKParams,
   type Pyramid,
 } from './vision';
+import { AnchorModel } from './anchor';
 import { blurTemplateAlongMotion, CameraShakeEstimator, type ShakeEstimate } from './shake';
 
 export const POINT_INLIER = 0;
@@ -64,6 +65,8 @@ export interface TrackerFrame {
   gray: Float32Array;
   pyr: Pyramid;
   rgba: Uint8ClampedArray | null;
+  /** Lazily materializes RGBA only when an ONNX or chroma step requests colour from a planar YUV frame. */
+  ensureRgba?: () => Uint8ClampedArray | null;
   mask: MaskImage | null;
 }
 
@@ -153,6 +156,8 @@ export class PointTracker {
   private ref = new Float64Array(8);
   private c0x = 0;
   private c0y = 0;
+  private w0 = 0;
+  private h0 = 0;
   private pose = { cx: 0, cy: 0, s: 1, th: 0 };
   private vx = 0;
   private vy = 0;
@@ -163,6 +168,7 @@ export class PointTracker {
   private searchCamX = 0;
   private searchCamY = 0;
   private shake = new CameraShakeEstimator();
+  private anchor = new AnchorModel();
   private lastCam: ShakeEstimate = { dx: 0, dy: 0, conf: 0 };
   private tplInit: Float32Array | null = null;
   private tplRecent: Float32Array | null = null;
@@ -175,11 +181,11 @@ export class PointTracker {
   private rawCx = 0;
   private rawCy = 0;
   private lastRawTh = 0;
-  private fCx = new OneEuro(2.0, 0.48, 7.0);
-  private fCy = new OneEuro(2.0, 0.48, 7.0);
+  private fCx = new OneEuro(2.8, 0.72, 9.0);
+  private fCy = new OneEuro(2.8, 0.72, 9.0);
   private fLogS = new OneEuro(1.5, 0.10, 5.0);
   private fTh = new OneEuro(1.6, 0.12, 5.0);
-  private fQuad = Array.from({ length: 8 }, () => new OneEuro(2.0, 0.48, 7.0));
+  private fQuad = Array.from({ length: 8 }, () => new OneEuro(2.8, 0.72, 9.0));
   private sCap = 0;
   private sSrcLocal = new Float32Array(0);
   private sGuessLocal = new Float32Array(0);
@@ -315,12 +321,13 @@ export class PointTracker {
     }
     this.cropToggle = !this.cropToggle;
     const out = buf.length === need ? buf : buf.subarray(0, need);
-    const gray = f.rgba
-      ? cropGrayInto(f.rgba, f.w, ox, oy, cw, ch, out)
-      : (() => {
-          for (let y = 0; y < ch; y++) out.set(f.gray.subarray((oy + y) * f.w + ox, (oy + y) * f.w + ox + cw), y * cw);
-          return out;
-        })();
+    const gray =
+      f.gray.length >= f.w * f.h
+        ? (() => {
+            for (let y = 0; y < ch; y++) out.set(f.gray.subarray((oy + y) * f.w + ox, (oy + y) * f.w + ox + cw), y * cw);
+            return out;
+          })()
+        : cropGrayInto(f.rgba!, f.w, ox, oy, cw, ch, out);
     const lvls = Math.min(Math.max(3, this.P.levels), Math.max(2, Math.floor(Math.log2(Math.min(cw, ch) / 12))));
     return { ox, oy, w: cw, h: ch, pyr: buildPyramid(gray, cw, ch, lvls) };
   }
@@ -360,8 +367,9 @@ export class PointTracker {
       area = s * s;
     }
     if (x1 - x0 < 3 || y1 - y0 < 3) return new Float32Array(0);
-    const minDist = Math.min(24, Math.max(3, 0.68 * Math.sqrt(area / this.P.maxPts)));
-    const shrink = frame ? 0 : Math.min(0.32, (1.4 * this.P.lk.radius) / Math.sqrt(area));
+    const minDistFloor = frame ? 3 : Math.max(1.8, Math.min(3, Math.sqrt(area) * 0.14));
+    const minDist = Math.min(24, Math.max(minDistFloor, 0.68 * Math.sqrt(area / this.P.maxPts)));
+    const shrink = frame ? 0 : Math.min(0.24, (1.1 * this.P.lk.radius) / Math.max(8, Math.sqrt(area)));
 
     if (this.sSeedExisting.length < this.n * 2) this.sSeedExisting = new Float32Array(Math.max(this.n * 2, 384));
     const existingLocal = this.sSeedExisting;
@@ -454,9 +462,17 @@ export class PointTracker {
     this.frameW = f.w;
     this.frameH = f.h;
     this.P = this.params(f.w, f.h);
+    const qSz0 = quadSize(quad);
+    if (this.o.kind !== 'frame') {
+      this.P.lk.radius = qSz0 < 26 ? 4 : qSz0 < 46 ? 5 : qSz0 < 76 ? 6 : this.P.lk.radius;
+    }
     for (let i = 0; i < 8; i++) this.roi[i] = this.motion[i] = this.ref[i] = quad[i];
     this.c0x = quadCx(quad);
     this.c0y = quadCy(quad);
+    const xs = [quad[0], quad[2], quad[4], quad[6]];
+    const ys = [quad[1], quad[3], quad[5], quad[7]];
+    this.w0 = Math.max(6, Math.max(...xs) - Math.min(...xs));
+    this.h0 = Math.max(6, Math.max(...ys) - Math.min(...ys));
     this.pose = { cx: this.c0x, cy: this.c0y, s: 1, th: 0 };
     this.M = identity();
     this.predStep = identity();
@@ -479,7 +495,7 @@ export class PointTracker {
     this.frameNo = 0;
     this.resetFilters(this.motion);
 
-    const crop = this.makeCrop(f, this.c0x, this.c0y, quadSize(quad));
+    const crop = this.makeCrop(f, this.c0x, this.c0y, qSz0);
     const seeds = this.seed(crop, f.mask, this.P.maxPts);
     const real = seeds.length >> 1;
     this.append(seeds);
@@ -503,6 +519,7 @@ export class PointTracker {
       const t = this.patch(crop, this.roi);
       this.tplInit = t.std > 1.2 ? t.patch.slice() : null;
       this.tplRecent = t.std > 1.2 ? t.patch.slice() : null;
+      if (qSz0 <= 96) this.anchor.init(f, this.c0x, this.c0y, this.w0, this.h0);
     }
     this.prevCrop = crop;
     return null;
@@ -834,23 +851,44 @@ export class PointTracker {
     const prevPose = this.pose;
     const wasSearching = this.searching > 0;
 
+    const qSz = Math.max(8, quadSize(this.motion));
+    const ffVx = o.kind === 'frame' ? this.vx : this.lastCam.dx + this.relVx + 0.5 * this.relAx;
+    const ffVy = o.kind === 'frame' ? this.vy : this.lastCam.dy + this.relVy + 0.5 * this.relAy;
+
     if (o.kind === 'features') {
       this.pose = m.pose;
-      const { cx: rawCx, cy: rawCy, s: rawS, th: rawTh } = m.pose;
+      let { cx: rawCx, cy: rawCy } = m.pose;
+      const { s: rawS, th: rawTh } = m.pose;
+      if (!wasSearching && this.anchor.ready && Math.abs(rawTh) < 0.25 && rawS >= 0.82 && rawS <= 1.22) {
+        const hit = this.anchor.locate(f, rawCx, rawCy, this.w0, this.h0, Math.max(4.5, Math.min(10, qSz * 0.42)), false);
+        if (hit && hit.zncc >= 0.80 && hit.margin >= (hit.zncc >= 0.88 ? 0.035 : 0.06) && Math.hypot(hit.dx, hit.dy) <= Math.max(2.0, qSz * 0.16)) {
+          const ax = rawCx + hit.dx;
+          const ay = rawCy + hit.dy;
+          if (this.anchor.roundTrip(f, prevRawCx, prevRawCy, ax, ay, this.w0, this.h0, 6) <= Math.max(1.1, qSz * 0.06)) {
+            rawCx = ax;
+            rawCy = ay;
+            this.pose.cx = ax;
+            this.pose.cy = ay;
+          }
+        }
+      }
       this.rawCx = rawCx;
       this.rawCy = rawCy;
 
-      const cx = wasSearching ? rawCx : this.fCx.filter(rawCx);
-      const cy = wasSearching ? rawCy : this.fCy.filter(rawCy);
+      const abrupt = !wasSearching && Math.hypot(rawCx - prevRawCx - ffVx, rawCy - prevRawCy - ffVy) > Math.max(4.5, qSz * 0.22);
+      const cx = wasSearching || abrupt ? rawCx : this.fCx.filter(rawCx, 30, ffVx);
+      const cy = wasSearching || abrupt ? rawCy : this.fCy.filter(rawCy, 30, ffVy);
       const s = wasSearching ? rawS : Math.exp(this.fLogS.filter(Math.log(Math.max(0.05, rawS))));
       const unwrappedTh = this.lastRawTh + wrapAngle(rawTh - this.lastRawTh);
       this.lastRawTh = unwrappedTh;
       const th = wasSearching ? unwrappedTh : this.fTh.filter(unwrappedTh);
-      if (wasSearching) {
+      if (wasSearching || abrupt) {
         this.fCx.reset(cx);
         this.fCy.reset(cy);
-        this.fLogS.reset(Math.log(Math.max(0.05, rawS)));
-        this.fTh.reset(unwrappedTh);
+        if (wasSearching) {
+          this.fLogS.reset(Math.log(Math.max(0.05, rawS)));
+          this.fTh.reset(unwrappedTh);
+        }
       }
 
       const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
@@ -886,9 +924,32 @@ export class PointTracker {
       const oldRoiCx = quadCx(this.roi);
       const oldRoiCy = quadCy(this.roi);
       this.updateRegion(m.H, m.abs);
-      this.rawCx = quadCx(this.motion);
-      this.rawCy = quadCy(this.motion);
+      let rawCx = quadCx(this.motion);
+      let rawCy = quadCy(this.motion);
+      const rawSPre = quadSize(this.motion) / quadSize(this.ref);
+      const rawThPre = wrapAngle(quadAngle(this.motion) - quadAngle(this.ref));
+      if (!wasSearching && o.kind !== 'frame' && !o.cornerPin && this.anchor.ready && Math.abs(rawThPre) < 0.25 && rawSPre >= 0.82 && rawSPre <= 1.22) {
+        const hit = this.anchor.locate(f, rawCx, rawCy, this.w0, this.h0, Math.max(4.5, Math.min(10, qSz * 0.42)), false);
+        if (hit && hit.zncc >= 0.80 && hit.margin >= (hit.zncc >= 0.88 ? 0.035 : 0.06) && Math.hypot(hit.dx, hit.dy) <= Math.max(2.0, qSz * 0.16)) {
+          const ax = rawCx + hit.dx;
+          const ay = rawCy + hit.dy;
+          if (this.anchor.roundTrip(f, prevRawCx, prevRawCy, ax, ay, this.w0, this.h0, 6) <= Math.max(1.1, qSz * 0.06)) {
+            for (let i = 0; i < 4; i++) {
+              this.motion[i * 2] += hit.dx;
+              this.motion[i * 2 + 1] += hit.dy;
+              this.roi[i * 2] += hit.dx;
+              this.roi[i * 2 + 1] += hit.dy;
+            }
+            this.M = mul(new Float64Array([1, 0, hit.dx, 0, 1, hit.dy, 0, 0, 1]), this.M);
+            rawCx = ax;
+            rawCy = ay;
+          }
+        }
+      }
+      this.rawCx = rawCx;
+      this.rawCy = rawCy;
 
+      const abrupt = !wasSearching && Math.hypot(this.rawCx - prevRawCx - ffVx, this.rawCy - prevRawCy - ffVy) > Math.max(4.5, qSz * 0.22);
       if (wasSearching) {
         this.resetFilters(this.motion);
         this.predStep = identity();
@@ -908,7 +969,11 @@ export class PointTracker {
         if (o.cornerPin || o.model === 'affine' || o.model === 'perspective') {
           const rawMx = this.rawCx;
           const rawMy = this.rawCy;
-          for (let i = 0; i < 8; i++) this.motion[i] = this.fQuad[i].filter(this.motion[i]);
+          if (abrupt) {
+            for (let i = 0; i < 8; i++) this.fQuad[i].reset(this.motion[i]);
+          } else {
+            for (let i = 0; i < 8; i++) this.motion[i] = this.fQuad[i].filter(this.motion[i], 30, i % 2 ? ffVy : ffVx);
+          }
           if (o.kind !== 'frame') {
             if (o.cornerPin && o.shape === 'quad') {
               for (let i = 0; i < 8; i++) this.roi[i] = this.motion[i];
@@ -924,10 +989,14 @@ export class PointTracker {
             }
           }
         } else {
-          const rawS = quadSize(this.motion) / quadSize(this.ref);
-          const rawTh = wrapAngle(quadAngle(this.motion) - quadAngle(this.ref));
-          const cx = this.fCx.filter(this.rawCx);
-          const cy = this.fCy.filter(this.rawCy);
+          const rawS = rawSPre;
+          const rawTh = rawThPre;
+          const cx = abrupt ? this.rawCx : this.fCx.filter(this.rawCx, 30, ffVx);
+          const cy = abrupt ? this.rawCy : this.fCy.filter(this.rawCy, 30, ffVy);
+          if (abrupt) {
+            this.fCx.reset(cx);
+            this.fCy.reset(cy);
+          }
           const s = Math.exp(this.fLogS.filter(Math.log(Math.max(0.05, rawS))));
           const unwrappedTh = this.lastRawTh + wrapAngle(rawTh - this.lastRawTh);
           this.lastRawTh = unwrappedTh;
@@ -961,13 +1030,13 @@ export class PointTracker {
       const obsRelY = this.rawCy - prevRawCy - this.lastCam.dy;
       const pRelX = this.relVx;
       const pRelY = this.relVy;
-      const qSz = Math.max(8, quadSize(this.motion));
       const rAlpha = Math.hypot(obsRelX - pRelX, obsRelY - pRelY) > qSz * 0.22 ? 0.8 : 0.6;
       this.relVx = pRelX * (1 - rAlpha) + obsRelX * rAlpha;
       this.relVy = pRelY * (1 - rAlpha) + obsRelY * rAlpha;
       const aLim = qSz * 0.45;
       this.relAx = Math.max(-aLim, Math.min(aLim, this.relAx * 0.45 + (obsRelX - pRelX) * 0.55));
       this.relAy = Math.max(-aLim, Math.min(aLim, this.relAy * 0.45 + (obsRelY - pRelY) * 0.55));
+      if (this.anchor.ready) this.anchor.keepPrev(f);
     }
 
     let k = 0;
@@ -1148,12 +1217,16 @@ export class PointTracker {
       }
     }
 
+    const wasSearching = this.searching > 0;
+    const evalX = patchEval ? quadCx(this.motion) : cx;
+    const evalY = patchEval ? quadCy(this.motion) : cy;
     this.accept(f, currCrop, m);
     let conf = Math.min(1, 0.32 + 0.68 * Math.min(1, m.geo * 1.15) * Math.min(1, m.inliers / 10));
     if (this.tplInit && o.kind !== 'frame') {
       const mx = quadCx(this.motion) - cx;
       const my = quadCy(this.motion) - cy;
-      const t = this.evalPatchNcc(currCrop, this.motion, qSize, mx, my);
+      const needReEval = !patchEval || wasSearching || Math.hypot(quadCx(this.motion) - evalX, quadCy(this.motion) - evalY) > 1.0;
+      const t = needReEval ? this.evalPatchNcc(currCrop, this.motion, qSize, mx, my) : patchEval!;
       if (t.std > 1.2) {
         conf = 0.65 * conf + 0.35 * Math.max(0, t.ncc);
         if (t.ncc < 0.16) this.unlike++;

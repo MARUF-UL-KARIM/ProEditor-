@@ -48,6 +48,22 @@ export function sanitizeProject(p: Project): Project {
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null;
+let dirty = false;
+
+export async function flushPersistence(): Promise<void> {
+  if (timer) {
+    clearTimeout(timer);
+    timer = null;
+  }
+  if (!dirty) return;
+  dirty = false;
+  try {
+    await idbSet('kv', 'project', useStore.getState().project);
+    useStore.setState({ savedAt: Date.now() });
+  } catch (e) {
+    console.warn('autosave flush failed', e);
+  }
+}
 
 /** Load the autosaved project from IndexedDB and keep it saved from now on. */
 export async function initPersistence() {
@@ -65,8 +81,11 @@ export async function initPersistence() {
   useStore.setState({ loaded: true, savedAt: Date.now() });
   useStore.subscribe((s, prev) => {
     if (s.project === prev.project) return;
+    dirty = true;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
+      timer = null;
+      dirty = false;
       idbSet('kv', 'project', useStore.getState().project)
         .then(() => useStore.setState({ savedAt: Date.now() }))
         .catch((e) => console.warn('autosave failed', e));

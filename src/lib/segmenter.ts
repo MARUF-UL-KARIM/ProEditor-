@@ -2,7 +2,7 @@
 import type { ImageSegmenter } from '@mediapipe/tasks-vision';
 import type { MaskData } from './compositor';
 import { createMediaPipeTask } from './mediapipe';
-import { resolveModelUrl } from './modelUrl';
+import { resolveModelUrl, resolveWasmBase } from './modelUrl';
 
 let seg: ImageSegmenter | null = null;
 let loading: Promise<void> | null = null;
@@ -22,7 +22,12 @@ export function ensureSegmenter(): Promise<void> {
   if (loading) return loading;
   loading = (async () => {
     const { FilesetResolver, ImageSegmenter } = await import('@mediapipe/tasks-vision');
-    const files = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
+    const wasmBase = await resolveWasmBase(
+      '/mediapipe/wasm',
+      'vision_wasm_internal.wasm',
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm',
+    );
+    const files = await FilesetResolver.forVisionTasks(wasmBase);
     const modelAssetPath = await resolveModelUrl('/mediapipe/selfie_multiclass_256x256.tflite', 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite');
     seg = await createMediaPipeTask((delegate) =>
       ImageSegmenter.createFromOptions(files, {
